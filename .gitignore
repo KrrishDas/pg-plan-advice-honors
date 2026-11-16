@@ -26,6 +26,7 @@ TPC-H*/
 # Raw benchmark outputs
 tpch/results/**/q*/run*.txt
 tpch/results/**/q*/advice.txt
+tpch/results/**/q*/warmup*.txt
 
 # Editors
 .vscode/

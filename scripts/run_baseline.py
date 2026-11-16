@@ -21,6 +21,7 @@ RESULTS_DIR = TPCH_ROOT / "results" / "sf1" / "baseline"
 DATABASE = "tpch_sf1"
 
 NUM_RUNS = 3
+NUM_WARMUP_RUNS = 1 
 
 def run_psql(sql:str) -> subprocess.CompletedProcess:
     """
@@ -166,6 +167,50 @@ for query_number in range(1, 23):  # TPC-H has 22 queries
     execution_times = []
     query_failed = False
 
+    #-----------------
+    # WARMUP RUNS
+    #-----------------
+    for warmup_number in range(1, NUM_WARMUP_RUNS + 1):
+
+        print(
+            f" WARMUP RUN {warmup_number}/{NUM_WARMUP_RUNS}...",
+            end=" ",
+            flush=True
+        )
+
+        warmup_sql = prepare_explain_sql(
+            query_name,
+            query_sql,
+            "EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF)"
+        )
+
+        warmup_result = run_psql(warmup_sql)
+        warmup_file = query_result_dir / f"warmup{warmup_number}.txt"
+        combined_warmup_output = warmup_result.stdout
+
+        if warmup_result.stderr:
+            combined_warmup_output += "\n---STDERR---\n" + warmup_result.stderr
+
+        save_output(warmup_file, combined_warmup_output)
+
+        if warmup_result.returncode != 0:
+            print("FAILED")
+            print(f"    See {warmup_file}")
+            query_failed = True
+            break
+
+        warmup_execution_time = extract_execution_time(warmup_result.stdout)
+
+        if warmup_execution_time is not None:
+            print(f"{warmup_execution_time:.3f} ms (NOT MEASURED)")
+        else:
+            print("NO EXECUTION TIME FOUND (NOT MEASURED)")
+
+
+
+    #-----------------
+    # BASELINE MEASURED RUNS
+    #-----------------
     for run_number in range(1, NUM_RUNS + 1):
         print(f"    Baseline run {run_number}/{NUM_RUNS}...", end=" ", flush=True)
 
@@ -176,7 +221,7 @@ for query_number in range(1, 23):  # TPC-H has 22 queries
         output_file = query_result_dir / f"run{run_number}.txt"
         combined_output = result.stdout 
 
-        if result.stderr:
+        if result.stderr:   
             combined_output += "\n---STDERR---\n" + result.stderr
 
         save_output(output_file, combined_output)
@@ -262,6 +307,7 @@ metadata = f"""TPC-H SF1 Baseline Run
 Timestamp: {datetime.now().isoformat()}
 Database: {DATABASE}
 Number of measured runs per query: {NUM_RUNS}
+Number of warmup runs per query: {NUM_WARMUP_RUNS}
 
 psql:
 {PSQL}
