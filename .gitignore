@@ -1,0 +1,32 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Logs / temp files
+*.log
+*.tmp
+
+# Large/generated benchmark data
+*.tbl
+data/
+
+# External source/tool trees
+postgres/
+pg-install/
+pg-data/
+tpch-kit/
+TPC-H*/
+*.zip
+
+# Raw benchmark outputs
+tpch/results/**/q*/run*.txt
+tpch/results/**/q*/advice.txt
+
+# Editors
+.vscode/
+.idea/
