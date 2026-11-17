@@ -420,29 +420,133 @@ Screen the 22 queries and identify a smaller set of candidates for controlled pl
 
 ### Goal
 
-Identify TPC-H queries that expose planner decisions suitable for deeper experimentation.
+Identify a smaller subset of TPC-H queries that expose planner decisions suitable for deeper experimentation with `pg_plan_advice`.
+
+The objective of this phase is not to choose queries based only on runtime. Instead, the goal is to find queries where PostgreSQL exposes enough planner decisions that individual choices can be modified and evaluated in a controlled way.
+
+### Screening Method
+
+A separate analysis script was created:
+
+```text
+scripts/screen_candidates.py
+```
+
+The script reads:
+
+- the official baseline runtime summary;
+- the generated `pg_plan_advice` output for each query.
+
+It then produces a compact screening table containing features such as:
+
+- median baseline runtime;
+- number of join-order directives;
+- hash join directives;
+- merge join directives;
+- nested-loop directives;
+- sequential scan directives;
+- index scan directives;
+- index-only scan directives;
+- bitmap heap scan directives;
+- parallelism directives;
+- semijoin directives;
+- presence of subquery- or expression-related planner objects;
+- total number of generated advice directives.
+
+The resulting screening data is stored in:
+
+```text
+tpch/results/candidate_screening.csv
+```
+
+The script is intended as a structured analysis aid rather than an automatic ranking system. Final candidate selection remains a manual decision based on the complexity and interpretability of the planner choices exposed by each query.
 
 ### Screening Criteria
 
-Candidate selection will consider:
+Candidate selection considers:
 
 - number and complexity of joins;
 - availability of multiple join strategies;
 - join-order decisions;
 - scan and access-path choices;
-- use of parallel execution;
-- presence of subqueries;
-- planner cardinality estimates;
+- parallel execution decisions;
+- presence of subqueries or expression relations;
 - execution time;
-- potential for meaningful alternative plans.
+- number and variety of planner directives exposed by `pg_plan_advice`;
+- ability to modify one planner decision while keeping the rest of the plan relatively stable;
+- likelihood that resulting performance differences can be explained using estimates and execution behavior.
 
-Runtime alone will not determine candidate selection.
+Runtime alone is not used as the selection criterion.
 
-The goal is to identify queries where changing one planner decision at a time can help explain why PostgreSQL preferred a particular plan.
+For example, a long-running query with only a sequential-scan and parallelism decision may be less useful than a shorter query exposing multiple join methods, access paths, and join-order alternatives.
 
-### Candidate Selection
+### Screening Results
 
-_To be completed._
+The initial screening identified several queries with comparatively rich planner behavior.
+
+The strongest initial candidates were:
+
+- **Q18**  
+  Baseline runtime of approximately 10.3 seconds.  
+  Exposes join ordering, Hash Join, Merge Join, Nested Loop, sequential scan, index scan, parallelism, and subquery-related planner behavior.
+
+- **Q07**  
+  Baseline runtime of approximately 8.9 seconds.  
+  Exposes multiple Nested Loop decisions, Hash Join, join ordering, index access paths, and parallel execution.
+
+- **Q21**  
+  Baseline runtime of approximately 7.2 seconds.  
+  Contains a relatively complex join graph with Hash Join, Nested Loop, index scans, and parallelism decisions.
+
+- **Q20**  
+  Baseline runtime of approximately 2.9 seconds.  
+  Exposes a broad variety of planner choices, including Hash Join, Nested Loop, sequential scan, index scan, bitmap heap scan, semijoin behavior, and parallelism.
+
+Additional queries with potentially useful planner behavior include:
+
+- Q08
+- Q02
+- Q17
+- Q11
+
+Queries such as Q01 and Q06 expose relatively few planner decisions and are therefore less attractive as primary case studies despite nontrivial runtimes.
+
+Very short-running queries such as Q19 and Q22 may also be less useful for primary performance case studies because small absolute runtime differences can be more sensitive to measurement noise.
+
+### Initial Candidate Set
+
+The initial candidate set for deeper experimentation is:
+
+```text
+Primary:
+Q18
+Q07
+Q21
+Q20
+
+Secondary:
+Q08
+Q02
+Q17
+Q11
+```
+
+This is a screening result rather than a final commitment to use all of these queries in the final report.
+
+The next phase will begin with one primary candidate and modify individual planner decisions one at a time.
+
+### Next Step
+
+Inspect the baseline plan and generated advice for the first selected candidate in detail.
+
+For each experiment:
+
+1. identify one planner decision to modify;
+2. keep the remaining advice fixed where possible;
+3. execute the default and alternative configurations under the same warm-up and repeated-run methodology;
+4. compare execution time, planner cost, cardinality estimates, buffers, loops, and plan structure;
+5. determine whether the alternative plan is meaningfully faster or slower;
+6. investigate why PostgreSQL preferred the original plan.
 
 ---
 
