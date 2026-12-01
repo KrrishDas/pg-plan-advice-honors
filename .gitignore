@@ -31,3 +31,7 @@ tpch/results/**/q*/warmup*.txt
 # Editors
 .vscode/
 .idea/
+
+# Raw experiment execution outputs
+tpch/results/**/warmup*.txt
+tpch/results/**/run[0-9]*.txt

@@ -1,0 +1,2 @@
+query,experiment,run1_ms,run2_ms,run3_ms,median_ms,status
+q18,subquery_seq_scan,10280.287,10715.896,10378.474,10378.474,success
