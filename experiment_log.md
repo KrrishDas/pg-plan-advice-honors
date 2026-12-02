@@ -558,23 +558,40 @@ Each experiment modifies selected planner decisions using
 `pg_plan_advice` and compares the resulting execution plan against
 PostgreSQL's default plan.
 
-### Query 18 — Subquery Access Path Modification
+### Query 18 — Access Paths, Join Strategies, and Parallel Execution
+
+#### Goal
+
+Investigate whether alternative execution strategies can improve
+the performance of TPC-H Query 18, and identify the planner
+decisions responsible for any observed performance differences.
+
+Q18 was selected because of its relatively high baseline runtime,
+complex join structure, aggregate subquery, and variety of planner
+decisions exposed by `pg_plan_advice`.
 
 #### Baseline Plan
 
-PostgreSQL selected an Index Scan using `lineitem_pkey` inside
-the subquery, followed by a GroupAggregate on `l_orderkey`.
+The default PostgreSQL execution plan uses:
 
-The primary-key index provides ordered input for aggregation,
-avoiding an explicit sorting operation.
+- an Index Scan using `lineitem_pkey` inside the subquery;
+- a GroupAggregate on `l_orderkey`;
+- a Hash Join with `orders`;
+- a Merge Join with `customer`;
+- a Nested Loop with the outer `lineitem` relation;
+- parallel execution with two workers and the participating leader.
+
+The primary-key index provides ordered input for the subquery
+aggregation, avoiding an explicit sorting operation.
 
 However, parallel execution occurs outside the subquery.
-Consequently, each of the three participating processes independently
-scans and aggregates the entire `lineitem` relation.
+Each of the three participating processes independently scans
+and aggregates the entire `lineitem` relation.
 
-The baseline subquery therefore processes approximately 18 million
-row visits across three processes, despite the relation containing
-only 6,001,215 rows.
+This results in approximately 18 million subquery scan row visits,
+despite the relation containing only 6,001,215 rows.
+
+The baseline median execution time is **10302.192 ms**.
 
 #### Relevant Generated Advice
 
@@ -589,29 +606,45 @@ INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey
 GATHER_MERGE((customer orders lineitem unnamed_subquery))
 ```
 
-The original advice is stored in:
+[Original plan advice](tpch/experiments/q18/baseline_advice.txt)
 
-[`baseline_advice.txt`](tpch/experiments/q18/baseline_advice.txt)
+#### Experimental Methodology
 
-#### Planner Decision Under Test
+All configurations use:
 
-Replace the full primary-key index scan inside the subquery with
-a sequential scan.
+- the same TPC-H SF1 database, schema, indexes, and statistics;
+- one warm-up execution;
+- three measured executions;
+- median execution time for performance comparison;
+- `EXPLAIN (ANALYZE, COSTS ON, BUFFERS)` for execution analysis.
 
-The outer `lineitem` index scan, join order, and join methods are
-retained.
+Alternative plans additionally use `PLAN_ADVICE` to validate
+the supplied planner constraints.
 
-The initial modification produced partially failed advice for the
-original `GATHER_MERGE` directive. PostgreSQL attempted to move
-parallel execution inside the subquery instead.
+The experiments are executed using:
 
-The original parallelism constraint was therefore removed, allowing
-the optimizer to select a compatible parallel execution strategy.
+[`run_plan_experiment.py`](scripts/run_plan_experiment.py)
 
-This means that the experiment tests an access-path modification
-with parallelism left unconstrained.
+Before execution, the runner generates a combined preflight
+comparison of the original and modified execution plans.
 
-#### Alternative Advice
+---
+
+#### Experiment 1 — Subquery Access Path Modification
+
+##### Planner Decision Under Test
+
+Replace the full primary-key index scan inside the subquery
+with a sequential scan while retaining the original join
+order, join methods, and outer `lineitem` index scan.
+
+The initial modification produced partially failed advice for
+the original `GATHER_MERGE` directive.
+
+The parallelism constraint was therefore removed, allowing
+PostgreSQL to choose a compatible execution strategy.
+
+##### Alternative Advice
 
 ```text
 JOIN_ORDER(orders unnamed_subquery customer lineitem)
@@ -622,108 +655,43 @@ SEQ_SCAN(orders customer lineitem@unnamed_subquery)
 INDEX_SCAN(lineitem public.lineitem_pkey)
 ```
 
-All eight supplied advice constraints were successfully matched
-during execution.
+All eight supplied advice constraints matched successfully.
 
-The modified advice is stored in:
+[Alternative advice](tpch/experiments/q18/subquery_seq_scan/advice.txt)
 
-[`advice.txt`](tpch/experiments/q18/subquery_seq_scan/advice.txt)
+##### Hypothesis
 
-#### Hypothesis
+Sequential access may be more efficient when the entire
+relation must be processed.
 
-A sequential scan may be more efficient than an index scan when
-the entire relation must be processed.
+Moving parallelism inside the subquery may also eliminate
+redundant full-table scans and aggregation.
 
-Additionally, moving parallel execution inside the subquery may
-eliminate redundant full-table scans and aggregation across
-participating processes.
+However, losing the ordering provided by the primary-key
+index may introduce additional aggregation and sorting costs.
 
-However, losing the ordering provided by the primary-key index
-may introduce additional aggregation and sorting costs.
+##### Runtime Results
 
-#### Runtime Results
-
-Both configurations use one warm-up execution followed by three
-measured executions, with the median used for comparison.
-
-| Measurement | Modified Plan (ms) |
+| Measurement | Execution Time (ms) |
 |---|---:|
 | Run 1 | 10280.287 |
 | Run 2 | 10715.896 |
 | Run 3 | 10378.474 |
 | Median | 10378.474 |
+| Runtime change against baseline | +0.74% |
 
-Comparison against the previously collected baseline:
+[Experiment results](tpch/results/sf1/experiments/q18/subquery_seq_scan/)
 
-| Configuration | Median Runtime (ms) |
-|---|---:|
-| Default PostgreSQL plan | 10302.192 |
-| Modified plan | 10378.474 |
-| Absolute difference | +76.282 |
-| Relative difference | +0.74% |
+##### Actual Execution Behavior
 
-The modified plan was approximately 0.74% slower than the default
-plan. This difference is small relative to the observed runtime
-variability and does not establish a meaningful performance advantage
-for either configuration.
-
-The results are available in:
-
-- [Experiment summary](tpch/results/sf1/experiments/q18/subquery_seq_scan/summary.csv)
-- [Preflight plan comparison](tpch/results/sf1/experiments/q18/subquery_seq_scan/preflight.txt)
-- [Experiment metadata](tpch/results/sf1/experiments/q18/subquery_seq_scan/metadata.txt)
-
-#### Cost and Cardinality Estimates
-
-| Metric | Default | Modified |
-|---|---:|---:|
-| Estimated total cost | 673454.54 | 770168.10 |
-| Estimated qualifying subquery groups | 125605 | 125605 |
-| Actual qualifying subquery groups | 57 | 57 |
-| Final result rows | 57 | 57 |
-
-The modified plan has an estimated total cost approximately 14.36%
-higher than the default plan.
-
-A substantial cardinality estimation error was observed in the
-subquery predicate:
-
-```sql
-HAVING SUM(l_quantity) > 300
-```
-
-PostgreSQL estimated that 125,605 groups would satisfy this condition,
-while only 57 groups actually qualified.
-
-This represents an overestimation factor of approximately 2,204.
-
-The estimation error propagates through subsequent join decisions,
-as observed in the modified execution plan:
-
-| Plan Node | Estimated Rows | Actual Rows |
-|---|---:|---:|
-| Finalize GroupAggregate (subquery) | 125605 | 57 |
-| Hash Join | 125605 | 57 |
-| Merge Join | 125605 | 57 |
-| Nested Loop | 502476 | 399 |
-
-This observation motivates further investigation into whether
-incorrect cardinality estimates influence join ordering, join
-methods, and access-path selection.
-
-#### Actual Execution Behavior
-
-The original subquery execution strategy was:
+The subquery execution strategy changed from:
 
 ```text
-Index Scan using lineitem_pkey
+Index Scan
     -> GroupAggregate
 ```
 
-This operation was independently executed by three participating
-processes.
-
-The modified subquery execution strategy was:
+to:
 
 ```text
 Parallel Seq Scan
@@ -733,32 +701,11 @@ Parallel Seq Scan
     -> Finalize GroupAggregate
 ```
 
-Parallel execution moved inside the subquery, distributing the
-scan across three participating processes.
+Parallel execution moved inside the subquery, reducing total
+subquery scan row visits from approximately 18 million to
+6 million.
 
-The following metrics were collected from representative measured
-execution plans:
-
-| Metric | Default | Modified |
-|---|---:|---:|
-| Subquery scan row visits | 18003645 | 6001215 |
-| Shared buffer hits | 264141 | 10043 |
-| Shared buffer reads | 158830 | 132547 |
-| Total shared buffer accesses | 422971 | 142590 |
-| Temporary blocks read | 1875 | 50123 |
-| Temporary blocks written | 1881 | 78410 |
-| Subquery aggregation completion time (ms) | 9922.317 | 9684.431 |
-
-The modified plan reduced total subquery scan row visits by
-approximately 66.7% and shared-buffer accesses by approximately
-66.3%.
-
-However, temporary block activity increased substantially:
-
-- Temporary blocks read increased approximately 26.7 times.
-- Temporary blocks written increased approximately 41.7 times.
-
-The Partial HashAggregate reported:
+However, the Partial HashAggregate reported:
 
 ```text
 Planned Partitions: 16
@@ -767,83 +714,404 @@ Memory Usage: 8337kB
 Disk Usage: 80224kB
 ```
 
-Both parallel workers reported similar memory usage and disk spills.
+Similar disk spills occurred in both parallel workers.
 
-The subsequent sorting operations also exceeded their available
-memory and used external merge sorting, with approximately
-37–38 MB of disk space per participating process.
+The subsequent sorting operations also spilled to disk,
+using approximately 37–38 MB per participating process.
 
-#### Interpretation
+Compared with the default plan:
 
-The sequential-scan alternative successfully eliminated redundant
-full-table scanning across participating processes.
+- shared-buffer accesses decreased by approximately 66.3%;
+- temporary blocks read increased approximately 26.7 times;
+- temporary blocks written increased approximately 41.7 times.
 
-However, replacing the index scan removed the ordering provided by
-the primary-key index.
+##### Interpretation and Conclusion
 
-The original plan could perform ordered aggregation directly over
-the index scan, whereas the modified plan required partial hash
-aggregation, sorting, and final aggregation.
+The modified plan eliminated redundant full-table scanning,
+but lost the ordering provided by the primary-key index.
 
-The partial hash aggregation and sorting operations exceeded their
-available memory and spilled to temporary files.
+The resulting hash aggregation and sorting spills provide
+a plausible explanation for why the reduction in scanning
+work did not translate into improved runtime.
 
-These additional operations provide a plausible explanation for
-why the reduction in scanning work did not translate into a
-meaningful runtime improvement.
+The performance difference of 0.74% is small relative to
+the observed runtime variability.
 
-A second important observation is the substantial overestimation
-of qualifying subquery groups.
+Neither configuration demonstrates a meaningful performance
+advantage under the tested conditions.
 
-PostgreSQL expects approximately 125,605 qualifying orders and
-selects subsequent joins and access paths accordingly. In reality,
-only 57 orders qualify.
+Because parallelism was left unconstrained, the observed
+differences cannot be attributed exclusively to the change
+in access path.
 
-If the optimizer had a more accurate estimate, indexed lookups
-and alternative join strategies might become more attractive than
-sequentially scanning the `orders` and `customer` relations.
+---
 
-This remains a hypothesis requiring further experimentation.
+#### Experiment 2 — Subquery-First Indexed Joins
 
-#### Conclusion
+##### Planner Decision Under Test
 
-The modified plan did not produce a meaningful performance
-improvement over PostgreSQL's default plan under the current
-experimental configuration.
+The first experiment revealed a substantial cardinality
+estimation error in the subquery:
 
-The experiment demonstrates a trade-off between ordered index
-access and sequential access followed by memory-intensive
-aggregation and sorting.
+```sql
+HAVING SUM(l_quantity) > 300
+```
 
-Although the alternative reduced scanning work substantially,
-increased temporary-file activity appears to have offset the
-potential performance benefit.
+PostgreSQL estimates that 125,605 groups satisfy the predicate,
+while only 57 groups actually qualify.
 
-Because the original parallelism constraint was removed, the
-observed differences cannot be attributed exclusively to the
-access-path modification.
+Given this small actual result, an alternative join strategy
+was constructed that:
 
-The experiment also identified a substantial cardinality estimation
-error that persisted across both configurations.
+- places the subquery first in the join order;
+- replaces the Hash Join and Merge Join with Nested Loops;
+- replaces sequential scans on `orders` and `customer`
+  with primary-key index scans;
+- retains the original ordered subquery index scan;
+- leaves parallelism unconstrained.
 
-The current comparison uses a previously collected baseline.
-Any significant performance improvement identified in subsequent
-experiments should be validated against freshly measured default
-plans under equivalent conditions.
+##### Alternative Advice
 
-#### Next Steps
+```text
+JOIN_ORDER(unnamed_subquery orders customer lineitem)
+NESTED_LOOP_PLAIN(orders customer lineitem)
+INDEX_SCAN(orders public.orders_pkey
+           customer public.customer_pkey
+           lineitem public.lineitem_pkey
+           lineitem@unnamed_subquery public.lineitem_pkey)
+```
 
-- Investigate the effect of `work_mem` and `hash_mem_multiplier`
-  on aggregation and sorting spills.
-- Compare the default and modified plans under equivalent
-  increased-memory configurations.
-- Explore alternative join orders and indexed lookups that may
-  benefit from the small actual subquery result.
-- Investigate PostgreSQL's selectivity estimation for aggregate
+All eight supplied advice constraints matched successfully.
+
+PostgreSQL selected a serial execution strategy.
+
+[Alternative advice](tpch/experiments/q18/subquery_first_join_order/advice.txt)
+
+##### Hypothesis
+
+Indexed Nested Loop joins may be more efficient than scanning
+entire relations when only 57 qualifying orders require lookups.
+
+The substantial cardinality overestimation may cause PostgreSQL
+to assign an excessively high estimated cost to this strategy.
+
+##### Runtime Results
+
+| Measurement | Execution Time (ms) |
+|---|---:|
+| Run 1 | 6394.593 |
+| Run 2 | 6436.986 |
+| Run 3 | 6114.574 |
+| Median | 6394.593 |
+| Runtime reduction against baseline | 37.93% |
+| Speedup against baseline | 1.61x |
+
+[Experiment results](tpch/results/sf1/experiments/q18/subquery_first_join_order/)
+
+##### Actual Execution Behavior
+
+The modified execution strategy is:
+
+```text
+Index Scan on subquery lineitem
+    -> GroupAggregate
+    -> Nested Loop with orders
+    -> Nested Loop with customer
+    -> Nested Loop with lineitem
+    -> Incremental Sort
+    -> GroupAggregate
+    -> Sort
+    -> Limit
+```
+
+The subquery executes once, processing all 6,001,215 rows
+and producing 57 qualifying orders.
+
+The subsequent joins perform:
+
+- 57 index searches using `orders_pkey`;
+- 57 index searches using `customer_pkey`;
+- 57 index searches using `lineitem_pkey`.
+
+The final Nested Loop produces 399 intermediate rows,
+which are aggregated into 57 final result rows.
+
+Total shared-buffer accesses decrease by approximately
+69.3% compared with the baseline.
+
+No temporary block activity is reported in the measured
+execution plan.
+
+##### Cost and Cardinality Estimates
+
+| Plan Node | Estimated Rows | Actual Rows |
+|---|---:|---:|
+| Subquery GroupAggregate | 125605 | 57 |
+| Nested Loop with orders | 125605 | 57 |
+| Nested Loop with customer | 125605 | 57 |
+| Nested Loop with lineitem | 502476 | 399 |
+
+The modified plan has an estimated total cost of 889761.04,
+approximately 32.12% higher than the default plan.
+
+Despite this higher estimated cost, the modified plan
+executes approximately 37.93% faster.
+
+##### Interpretation and Conclusion
+
+The alternative plan provides a substantial performance
+improvement, exceeding the project's initial 20% threshold
+for deeper investigation.
+
+Potential contributors include:
+
+- elimination of redundant subquery computation;
+- indexed lookups instead of full relation scans;
+- elimination of Merge Join sorting;
+- elimination of temporary-file activity.
+
+However, several related planner decisions changed
+simultaneously.
+
+The experiment therefore does not establish whether the
+modified join strategy or the elimination of parallel
+execution is primarily responsible for the improvement.
+
+A further controlled experiment is required to distinguish
+these effects.
+
+---
+
+#### Experiment 3 — Original Join Strategy Without Parallelism
+
+##### Planner Decision Under Test
+
+Isolate the effect of parallel execution by retaining the
+original join order, join methods, access paths, and ordered
+subquery aggregation strategy.
+
+Only the parallelism advice is modified.
+
+##### Alternative Advice
+
+```text
+JOIN_ORDER(orders unnamed_subquery customer lineitem)
+MERGE_JOIN_PLAIN(customer)
+NESTED_LOOP_PLAIN(lineitem)
+HASH_JOIN(unnamed_subquery)
+SEQ_SCAN(orders customer)
+INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey
+           lineitem public.lineitem_pkey)
+NO_GATHER(customer orders lineitem unnamed_subquery
+          lineitem@unnamed_subquery)
+```
+
+All 13 supplied advice constraints matched successfully.
+
+[Alternative advice](tpch/experiments/q18/serial_original_joins/advice.txt)
+
+##### Hypothesis
+
+If redundant subquery computation is the dominant contributor
+to the default plan's inefficiency, eliminating parallel
+execution should substantially reduce runtime even when
+the original join strategy is preserved.
+
+If the indexed join strategy is the dominant contributor,
+this configuration should perform substantially worse
+than Experiment 2.
+
+##### Runtime Results
+
+| Measurement | Execution Time (ms) |
+|---|---:|
+| Run 1 | 6609.878 |
+| Run 2 | 6745.547 |
+| Run 3 | 6556.942 |
+| Median | 6609.878 |
+| Runtime reduction against baseline | 35.84% |
+| Speedup against baseline | 1.56x |
+
+[Experiment results](tpch/results/sf1/experiments/q18/serial_original_joins/)
+
+##### Actual Execution Behavior
+
+The original join strategy is preserved:
+
+```text
+Index Scan + GroupAggregate (subquery)
+    -> Hash Join with orders
+    -> Merge Join with customer
+    -> Nested Loop with lineitem
+    -> Incremental Sort
+    -> GroupAggregate
+    -> Sort
+    -> Limit
+```
+
+The subquery Index Scan and GroupAggregate execute once
+rather than three times.
+
+The sequential scans on `orders` and `customer` remain
+present.
+
+The customer sorting operation still uses external merge
+sorting, but executes only once.
+
+Compared with the default plan:
+
+- subquery scan row visits decrease by approximately 66.7%;
+- total shared-buffer accesses decrease by approximately 62.4%;
+- temporary block activity decreases by approximately 66.7%.
+
+The cardinality estimation error remains unchanged.
+
+##### Interpretation and Conclusion
+
+Experiment 3 achieves approximately 94.5% of the absolute
+runtime savings observed in Experiment 2.
+
+The additional runtime reduction achieved by Experiment 2
+relative to Experiment 3 is approximately 3.26%.
+
+Because the original join order, join methods, and access
+paths were preserved, this experiment provides stronger
+evidence that redundant computation under the original
+parallel execution strategy is a major contributor to
+the observed performance difference.
+
+The cardinality estimation error remains relevant to
+planner costing and join selection, but the results do
+not establish it as the primary cause of the runtime
+improvement.
+
+---
+
+#### Combined Q18 Findings
+
+##### Runtime and Cost Comparison
+
+| Configuration | Estimated Cost | Median Runtime (ms) | Runtime Reduction |
+|---|---:|---:|---:|
+| Default PostgreSQL plan | 673454.54 | 10302.192 | -- |
+| Exp. 1: Sequential subquery scan | 770168.10 | 10378.474 | -0.74% |
+| Exp. 2: Subquery-first indexed joins | 889761.04 | 6394.593 | 37.93% |
+| Exp. 3: Serial original joins | 731177.41 | 6609.878 | 35.84% |
+
+Experiments 2 and 3 both produce runtime reductions exceeding
+35%, despite having higher estimated plan costs.
+
+This demonstrates a disagreement between the estimated
+relative costs of the tested plans and their observed
+execution performance.
+
+##### Execution Behavior Comparison
+
+| Metric | Default | Exp. 1 | Exp. 2 | Exp. 3 |
+|---|---:|---:|---:|---:|
+| Subquery scan row visits | 18003645 | 6001215 | 6001215 | 6001215 |
+| Shared buffer hits | 264141 | 10043 | 656 | 342 |
+| Shared buffer reads | 158830 | 132547 | 129232 | 158823 |
+| Total shared buffer accesses | 422971 | 142590 | 129888 | 159165 |
+| Temporary blocks read | 1875 | 50123 | 0 | 625 |
+| Temporary blocks written | 1881 | 78410 | 0 | 627 |
+| Final result rows | 57 | 57 | 57 | 57 |
+
+Runtime values represent the medians of three measured
+executions. Execution behavior metrics are obtained from
+individual representative measured plans.
+
+Buffer counts represent block accesses rather than
+distinct pages or confirmed physical disk reads.
+
+##### Cardinality Estimation
+
+All four configurations exhibit the same substantial
+subquery cardinality estimation error.
+
+The underlying `lineitem` relation is estimated accurately:
+
+| Metric | Estimated | Actual |
+|---|---:|---:|
+| Full lineitem scan rows | 6000664 | 6001215 |
+| Qualifying subquery groups | 125605 | 57 |
+
+The number of qualifying groups is overestimated by
+approximately 2,204 times.
+
+Of the 1,500,000 actual order groups, only 57 satisfy
+the aggregate predicate.
+
+This estimation error persists across different access
+paths, join strategies, and parallel execution strategies.
+
+The source of this error and its precise influence on
+planner costing require further investigation.
+
+##### Key Findings
+
+1. **Ordered index access remains competitive for full scans.**
+
+   Experiment 1 reduced scanning work but introduced
+   substantial aggregation and sorting spills.
+
+2. **Alternative plans can outperform PostgreSQL's default choice.**
+
+   Experiments 2 and 3 achieved runtime reductions exceeding
+   35%, despite receiving higher estimated plan costs.
+
+3. **Parallelism placement materially affects performance.**
+
+   Experiment 3 indicates that eliminating repeated
+   subquery computation is likely a dominant contributor
+   to the observed improvement.
+
+4. **Cardinality estimation remains an important planner limitation.**
+
+   The approximately 2,204-fold overestimation motivates
+   further investigation into aggregate predicate
+   selectivity estimation.
+
+5. **pg_plan_advice enables controlled planner investigation.**
+
+   Advice manipulation allows alternative execution
+   strategies to be evaluated without changing the query,
+   schema, or indexing configuration.
+
+   Advice feedback also helps identify incompatible
+   planner constraints before execution.
+
+##### Limitations
+
+- The alternative plans are compared against a previously
+  collected default baseline.
+- Three measured executions provide an exploratory
+  comparison rather than a statistical significance test.
+- Warm-up executions do not guarantee identical cache
+  conditions across configurations.
+- Experiment 2 modifies several related planner decisions.
+- Matching final result row counts does not independently
+  establish complete result equivalence.
+- The internal implementation reasons for the observed
+  costing and estimation behavior have not yet been
+  established.
+
+##### Next Steps
+
+- Validate the observed performance improvements against
+  fresh default-plan measurements.
+- Investigate PostgreSQL's costing of parallel paths
+  containing independently executed inner subplans.
+- Investigate selectivity estimation for aggregate
   predicates.
-- Validate promising alternative plans using fresh baseline
-  measurements.
+- Connect relevant PostgreSQL planner source code to
+  the experimental findings.
+- Evaluate an additional TPC-H query.
 
+Investigating increased working memory to reduce aggregation
+and sorting spills is deferred to potential future work.
+
+---
 ---
 
 ## 8. Cross-Query Findings

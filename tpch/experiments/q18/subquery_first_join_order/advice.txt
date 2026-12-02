@@ -1,0 +1,3 @@
+JOIN_ORDER(unnamed_subquery orders customer lineitem)
+NESTED_LOOP_PLAIN(orders customer lineitem)
+INDEX_SCAN(orders public.orders_pkey customer public.customer_pkey lineitem public.lineitem_pkey lineitem@unnamed_subquery public.lineitem_pkey)

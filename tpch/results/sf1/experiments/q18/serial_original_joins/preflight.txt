@@ -1,0 +1,114 @@
+
+============================================================
+ORIGINAL PLAN
+============================================================
+
+LOAD
+SET
+                                                                              QUERY PLAN                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=673454.29..673454.54 rows=100 width=71)
+   ->  Sort  (cost=673454.29..674710.48 rows=502476 width=71)
+         Sort Key: orders.o_totalprice DESC, orders.o_orderdate
+         ->  GroupAggregate  (cost=513651.07..654250.02 rows=502476 width=71)
+               Group Key: customer.c_custkey, orders.o_orderkey
+               ->  Gather Merge  (cost=513651.07..644200.50 rows=502476 width=44)
+                     Workers Planned: 2
+                     ->  Incremental Sort  (cost=512651.05..585202.28 rows=209365 width=44)
+                           Sort Key: customer.c_custkey, orders.o_orderkey
+                           Presorted Key: customer.c_custkey
+                           Estimated Groups: 150000
+                           ->  Nested Loop  (cost=512650.61..577858.63 rows=209365 width=44)
+                                 ->  Merge Join  (cost=512650.17..514185.15 rows=52335 width=43)
+                                       Merge Cond: (orders.o_custkey = customer.c_custkey)
+                                       ->  Sort  (cost=491577.71..491708.55 rows=52335 width=24)
+                                             Sort Key: orders.o_custkey
+                                             ->  Hash Join  (cost=453449.20..487475.83 rows=52335 width=24)
+                                                   Hash Cond: (orders.o_orderkey = lineitem_1.l_orderkey)
+                                                   ->  Parallel Seq Scan on orders  (cost=0.00..32386.00 rows=625000 width=20)
+                                                   ->  Hash  (cost=451879.14..451879.14 rows=125605 width=4)
+                                                         ->  GroupAggregate  (cost=0.43..451879.14 rows=125605 width=4)
+                                                               Group Key: lineitem_1.l_orderkey
+                                                               Filter: (sum(lineitem_1.l_quantity) > '300'::numeric)
+                                                               ->  Index Scan using lineitem_pkey on lineitem lineitem_1  (cost=0.43..416223.58 rows=6000664 width=9)
+                                       ->  Sort  (cost=21072.45..21447.45 rows=150000 width=23)
+                                             Sort Key: customer.c_custkey
+                                             ->  Seq Scan on customer  (cost=0.00..5100.00 rows=150000 width=23)
+                                 ->  Index Scan using lineitem_pkey on lineitem  (cost=0.43..1.06 rows=16 width=9)
+                                       Index Cond: (l_orderkey = orders.o_orderkey)
+ Generated Plan Advice:
+   JOIN_ORDER(orders unnamed_subquery customer lineitem)
+   MERGE_JOIN_PLAIN(customer)
+   NESTED_LOOP_PLAIN(lineitem)
+   HASH_JOIN(unnamed_subquery)
+   SEQ_SCAN(orders customer)
+   INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey lineitem
+    public.lineitem_pkey)
+   GATHER_MERGE((customer orders lineitem unnamed_subquery))
+(38 rows)
+
+
+
+
+============================================================
+MODIFIED PLAN
+============================================================
+
+LOAD
+SET
+                                                                           QUERY PLAN                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=731177.16..731177.41 rows=100 width=71)
+   ->  Sort  (cost=731177.16..732433.35 rows=502476 width=71)
+         Sort Key: orders.o_totalprice DESC, orders.o_orderdate
+         ->  GroupAggregate  (cost=532810.51..711972.89 rows=502476 width=71)
+               Group Key: customer.c_custkey, orders.o_orderkey
+               ->  Incremental Sort  (cost=532810.51..701923.37 rows=502476 width=44)
+                     Sort Key: customer.c_custkey, orders.o_orderkey
+                     Presorted Key: customer.c_custkey
+                     Estimated Groups: 150000
+                     ->  Nested Loop  (cost=532809.44..688260.60 rows=502476 width=44)
+                           ->  Merge Join  (cost=532809.01..535443.02 rows=125605 width=43)
+                                 Merge Cond: (orders.o_custkey = customer.c_custkey)
+                                 ->  Sort  (cost=511736.54..512050.55 rows=125605 width=24)
+                                       Sort Key: orders.o_custkey
+                                       ->  Hash Join  (cost=453449.20..498522.71 rows=125605 width=24)
+                                             Hash Cond: (orders.o_orderkey = lineitem_1.l_orderkey)
+                                             ->  Seq Scan on orders  (cost=0.00..41136.00 rows=1500000 width=20)
+                                             ->  Hash  (cost=451879.14..451879.14 rows=125605 width=4)
+                                                   ->  GroupAggregate  (cost=0.43..451879.14 rows=125605 width=4)
+                                                         Group Key: lineitem_1.l_orderkey
+                                                         Filter: (sum(lineitem_1.l_quantity) > '300'::numeric)
+                                                         ->  Index Scan using lineitem_pkey on lineitem lineitem_1  (cost=0.43..416223.58 rows=6000664 width=9)
+                                 ->  Sort  (cost=21072.45..21447.45 rows=150000 width=23)
+                                       Sort Key: customer.c_custkey
+                                       ->  Seq Scan on customer  (cost=0.00..5100.00 rows=150000 width=23)
+                           ->  Index Scan using lineitem_pkey on lineitem  (cost=0.43..1.06 rows=16 width=9)
+                                 Index Cond: (l_orderkey = orders.o_orderkey)
+ Supplied Plan Advice:
+   SEQ_SCAN(orders) /* matched */
+   SEQ_SCAN(customer) /* matched */
+   INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey) /* matched */
+   INDEX_SCAN(lineitem public.lineitem_pkey) /* matched */
+   JOIN_ORDER(orders unnamed_subquery customer lineitem) /* matched */
+   MERGE_JOIN_PLAIN(customer) /* matched */
+   NESTED_LOOP_PLAIN(lineitem) /* matched */
+   HASH_JOIN(unnamed_subquery) /* matched */
+   NO_GATHER(customer) /* matched */
+   NO_GATHER(orders) /* matched */
+   NO_GATHER(lineitem) /* matched */
+   NO_GATHER(unnamed_subquery) /* matched */
+   NO_GATHER(lineitem@unnamed_subquery) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(orders unnamed_subquery customer lineitem)
+   MERGE_JOIN_PLAIN(customer)
+   NESTED_LOOP_PLAIN(lineitem)
+   HASH_JOIN(unnamed_subquery)
+   SEQ_SCAN(orders customer)
+   INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey lineitem
+    public.lineitem_pkey)
+   NO_GATHER(customer orders lineitem unnamed_subquery lineitem@unnamed_subquery)
+(50 rows)
+
+
+

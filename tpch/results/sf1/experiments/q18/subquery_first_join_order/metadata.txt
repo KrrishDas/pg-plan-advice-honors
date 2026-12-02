@@ -1,0 +1,11 @@
+Query: q18
+Experiment: subquery_first_join_order
+Timestamp: 2026-12-01T20:41:10.617324
+Database: tpch_sf1
+Warm-up runs: 1
+Measured runs: 3
+
+Supplied Plan Advice:
+JOIN_ORDER(unnamed_subquery orders customer lineitem)
+NESTED_LOOP_PLAIN(orders customer lineitem)
+INDEX_SCAN(orders public.orders_pkey customer public.customer_pkey lineitem public.lineitem_pkey lineitem@unnamed_subquery public.lineitem_pkey)

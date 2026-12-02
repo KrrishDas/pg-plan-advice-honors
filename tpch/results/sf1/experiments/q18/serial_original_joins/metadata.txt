@@ -1,0 +1,15 @@
+Query: q18
+Experiment: serial_original_joins
+Timestamp: 2026-12-01T21:01:25.640555
+Database: tpch_sf1
+Warm-up runs: 1
+Measured runs: 3
+
+Supplied Plan Advice:
+JOIN_ORDER(orders unnamed_subquery customer lineitem)
+MERGE_JOIN_PLAIN(customer)
+NESTED_LOOP_PLAIN(lineitem)
+HASH_JOIN(unnamed_subquery)
+SEQ_SCAN(orders customer)
+INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey lineitem public.lineitem_pkey)
+NO_GATHER(customer orders lineitem unnamed_subquery lineitem@unnamed_subquery)

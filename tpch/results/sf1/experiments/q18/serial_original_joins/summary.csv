@@ -1,0 +1,2 @@
+query,experiment,run1_ms,run2_ms,run3_ms,median_ms,status
+q18,serial_original_joins,6609.878,6745.547,6556.942,6609.878,success

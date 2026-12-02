@@ -1,0 +1,2 @@
+query,experiment,run1_ms,run2_ms,run3_ms,median_ms,status
+q18,subquery_first_join_order,6394.593,6436.986,6114.574,6394.593,success
