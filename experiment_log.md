@@ -1096,40 +1096,683 @@ planner costing require further investigation.
   costing and estimation behavior have not yet been
   established.
 
-##### Next Steps
+### Query 07 — Access-Path Selection and Parallel Hash Joins
 
-- Validate the observed performance improvements against
-  fresh default-plan measurements.
-- Investigate PostgreSQL's costing of parallel paths
-  containing independently executed inner subplans.
-- Investigate selectivity estimation for aggregate
-  predicates.
-- Connect relevant PostgreSQL planner source code to
-  the experimental findings.
-- Evaluate an additional TPC-H query.
+#### Goal
 
-Investigating increased working memory to reduce aggregation
-and sorting spills is deferred to potential future work.
+Investigate whether an alternative access path and join strategy
+can improve the performance of TPC-H Query 07.
+
+Unlike Q18, the cardinality estimates at the main execution
+bottleneck are relatively accurate. This provides an opportunity
+to investigate performance discrepancies that may arise from
+access-path costing, join selection, and parallel execution
+rather than substantial cardinality estimation errors alone.
+
+#### Baseline Plan
+
+Q07 calculates trade revenue between France and Germany during
+1995 and 1996 using six relation instances.
+
+The default PostgreSQL plan consists of two main join branches:
+
+- Customer branch: Parallel Seq Scan on `customer`, Hash Join
+  with `nation n2`, and indexed Nested Loop with `orders`.
+- Supplier branch: Index Scan on `supplier`, memoized Nested
+  Loop with `nation n1`, and indexed Nested Loop with `lineitem`.
+
+The two branches are combined through a Hash Join, followed
+by sorting, Gather Merge, and final aggregation.
+
+The baseline median execution time is **8931.804 ms**.
+
+#### Relevant Generated Advice
+
+```text
+JOIN_ORDER(customer n2 orders (supplier n1 lineitem))
+NESTED_LOOP_PLAIN(orders lineitem)
+NESTED_LOOP_MEMOIZE(n1)
+HASH_JOIN(n2 (supplier lineitem n1))
+SEQ_SCAN(customer n2)
+INDEX_SCAN(orders public.idx_orders_custkey
+           supplier public.supplier_pkey
+           n1 public.nation_pkey
+           lineitem public.idx_lineitem_suppkey)
+GATHER_MERGE((supplier lineitem orders customer n1 n2))
+```
+
+[Original plan advice](tpch/experiments/q07/baseline_advice.txt)
+
+#### Baseline Bottleneck
+
+The supplier branch is independently executed by each of the
+three participating processes.
+
+Each process identifies 798 qualifying suppliers and performs
+798 index searches on `lineitem`.
+
+This results in 2,394 total supplier-driven index searches.
+
+The representative measured execution reports:
+
+```text
+Index Scan using idx_lineitem_suppkey on lineitem
+Actual Rows: 182.59
+Loops: 2394
+Index Searches: 2394
+Rows Removed by Filter: 417
+Buffers: shared hit=1017441 read=422681
+```
+
+This operation accounts for approximately 89.9% of the
+query's total shared-buffer accesses.
+
+The supplier branch completes in approximately 9454.780 ms
+per participating process in the representative execution.
+
+The main cardinality estimates are relatively accurate:
+
+| Plan Node | Estimated Rows | Actual Rows |
+|---|---:|---:|
+| Supplier-nation join | 800 | 798 |
+| Lineitem index lookup | 184 | 182.59 |
+| Supplier branch | 147022 | 145703 |
+| Gather Merge | 6118 | 5924 |
+
+The final aggregation substantially overestimates the number
+of result groups, predicting 6,118 instead of four.
+
+However, the final aggregation is not the primary execution
+bottleneck.
+
+The Memoize operation also performs as expected, achieving
+an estimated and actual cache hit rate of 99.75%, with
+no evictions or overflows.
+
+[Representative baseline plan](tpch/results/sf1/baseline/q07/representative_plan.txt)
 
 ---
+
+#### Experiment 1 — Lineitem-Driven Hash Join
+
+##### Planner Decision Under Test
+
+Replace supplier-driven indexed access to `lineitem` with a
+sequential scan and an alternative Hash Join strategy.
+
+The proposed strategy:
+
+- places `lineitem` first in the join order;
+- replaces the supplier-lineitem Nested Loop with a Hash Join;
+- replaces indexed lineitem access with sequential access;
+- reverses the inputs of the top-level Hash Join;
+- retains the customer-orders Nested Loop;
+- retains the supplier-nation memoization strategy;
+- leaves parallelism unconstrained.
+
+##### Alternative Advice
+
+```text
+JOIN_ORDER(lineitem (supplier n1) (customer n2 orders))
+HASH_JOIN((supplier n1) n2 (customer n2 orders))
+NESTED_LOOP_PLAIN(orders)
+NESTED_LOOP_MEMOIZE(n1)
+SEQ_SCAN(lineitem customer n2)
+INDEX_SCAN(orders public.idx_orders_custkey
+           supplier public.supplier_pkey
+           n1 public.nation_pkey)
+```
+
+All 12 supplied advice constraints matched successfully.
+
+[Alternative advice](tpch/experiments/q07/lineitem_hash_join/advice.txt)
+
+##### Hypothesis
+
+Sequentially scanning `lineitem` and joining it against a small
+hash table of qualifying suppliers may outperform repeated
+supplier-driven index searches.
+
+Although the alternative examines more tuples, improved access
+locality and a more effective distribution of parallel work
+may reduce overall execution costs.
+
+##### Runtime Results
+
+| Measurement | Execution Time (ms) |
+|---|---:|
+| Run 1 | 1004.838 |
+| Run 2 | 990.790 |
+| Run 3 | 996.315 |
+| Median | 996.315 |
+| Runtime reduction against baseline | 88.85% |
+| Speedup against baseline | 8.96x |
+
+[Experiment results](tpch/results/sf1/experiments/q07/lineitem_hash_join/)
+
+##### Actual Execution Behavior
+
+The modified plan uses:
+
+- a Parallel Seq Scan on `lineitem`;
+- a Hash Join against qualifying suppliers;
+- a Parallel Hash over the customer-orders branch;
+- a Parallel Hash Join combining both branches;
+- the original Gather Merge and final aggregation strategy.
+
+The expensive supplier-driven lineitem index searches are
+completely eliminated.
+
+Each participating process still independently constructs a
+small supplier hash table:
+
+```text
+Buckets: 1024
+Batches: 1
+Memory Usage: 57kB
+Actual Rows: 798
+```
+
+The customer-orders hash table is constructed cooperatively
+using Parallel Hash:
+
+```text
+Buckets: 131072
+Batches: 1
+Memory Usage: 8672kB
+```
+
+The alternative distributes the lineitem scan across the
+participating processes rather than independently repeating
+the expensive supplier-driven branch.
+
+Approximately six million lineitem tuples are examined,
+compared with approximately 1.44 million candidate tuple
+visits in the original indexed execution strategy.
+
+Despite examining more tuples, the alternative reduces total
+shared-buffer accesses by approximately 82.9%.
+
+No temporary block activity is reported.
+
+##### Cost and Cardinality Estimates
+
+| Metric | Default | Modified |
+|---|---:|---:|
+| Estimated total cost | 71032.60 | 169872.89 |
+| Estimated rows entering final aggregation | 6118 | 6118 |
+| Actual rows entering final aggregation | 5924 | 5924 |
+| Final result rows | 4 | 4 |
+
+The alternative has an estimated total cost approximately
+139% higher than the default plan.
+
+Despite this higher estimated cost, its measured runtime
+is approximately 88.85% lower.
+
+##### Interpretation and Conclusion
+
+The alternative produces a substantial performance improvement
+while retaining parallel execution.
+
+Potential contributors include:
+
+- elimination of repeated supplier-driven index searches;
+- reduced shared-buffer accesses;
+- improved data-access locality;
+- parallel scanning of the largest relation;
+- cooperative construction of the customer-orders hash table;
+- elimination of temporary-file activity.
+
+Unlike Q18, the original cardinality estimates at the main
+execution bottleneck are relatively accurate.
+
+The observed cost-performance discrepancy therefore cannot
+be explained solely by a large cardinality estimation error
+at that bottleneck.
+
+However, the experiment changes several related planner
+decisions simultaneously, preventing attribution of the
+improvement to an individual decision.
+
+A controlled serial execution of the original join strategy
+is required to investigate the contribution of repeated
+parallel computation.
+
+---
+
+#### Experiment 2 — Original Join Strategy Without Parallelism
+
+##### Planner Decision Under Test
+
+Retain the original join order, join methods, access paths,
+and memoization strategy while disabling parallel execution.
+
+Only the parallelism advice is modified.
+
+##### Alternative Advice
+
+```text
+JOIN_ORDER(customer n2 orders (supplier n1 lineitem))
+NESTED_LOOP_PLAIN(orders lineitem)
+NESTED_LOOP_MEMOIZE(n1)
+HASH_JOIN(n2 (supplier lineitem n1))
+SEQ_SCAN(customer n2)
+INDEX_SCAN(orders public.idx_orders_custkey
+           supplier public.supplier_pkey
+           n1 public.nation_pkey
+           lineitem public.idx_lineitem_suppkey)
+NO_GATHER(supplier lineitem orders customer n1 n2)
+```
+
+All 18 supplied advice constraints matched successfully.
+
+[Alternative advice](tpch/experiments/q07/serial_original_joins/advice.txt)
+
+##### Hypothesis
+
+If repeated parallel computation is the dominant contributor
+to the default plan's inefficiency, serial execution should
+recover a substantial fraction of the improvement observed
+in Experiment 1.
+
+Otherwise, the modified access path and join strategy may
+be necessary to achieve the larger improvement.
+
+##### Runtime Results
+
+| Measurement | Execution Time (ms) |
+|---|---:|
+| Run 1 | 7794.789 |
+| Run 2 | 7514.679 |
+| Run 3 | 7914.641 |
+| Median | 7794.789 |
+| Runtime reduction against baseline | 12.73% |
+| Speedup against baseline | 1.15x |
+
+[Experiment results](tpch/results/sf1/experiments/q07/serial_original_joins/)
+
+##### Actual Execution Behavior
+
+The original supplier branch executes once rather than
+three times.
+
+The number of lineitem index searches decreases from 2,394
+to 798.
+
+However, the supplier-driven Index Scan remains expensive:
+
+```text
+Index Scan using idx_lineitem_suppkey on lineitem
+Actual Rows: 182.59
+Loops: 798
+Index Searches: 798
+Buffers: shared hit=67579 read=412461
+```
+
+The supplier branch completes in approximately 6377.369 ms.
+
+The top-level Hash Join still uses a two-batch hash table
+and reports temporary-file activity.
+
+| Lineitem Index Scan Metric | Default | Serial |
+|---|---:|---:|
+| Index searches | 2394 | 798 |
+| Shared buffer hits | 1017441 | 67579 |
+| Shared buffer reads | 422681 | 412461 |
+| Total shared buffer accesses | 1440122 | 480040 |
+
+Although index searches decrease by approximately 66.7%,
+shared-buffer reads at this operation decrease by only
+approximately 2.4%.
+
+This suggests that repeated accesses in the original
+parallel plan benefited substantially from shared-buffer
+reuse.
+
+Shared-buffer reads do not necessarily correspond to
+physical disk reads because of operating-system caching.
+
+##### Interpretation and Conclusion
+
+Disabling parallelism produces a modest runtime improvement,
+but does not approach the performance of Experiment 1.
+
+The serial configuration recovers approximately 14.3% of
+the absolute runtime savings observed in Experiment 1.
+
+The lineitem-driven Hash Join alternative remains approximately
+7.82 times faster than the serial original plan.
+
+Unlike Q18, eliminating repeated parallel computation alone
+does not recover most of the observed performance improvement.
+
+The results suggest that the interaction between access-path
+selection, join strategy, and parallel execution is particularly
+important for Q07.
+
+---
+
+#### Combined Q07 Findings
+
+##### Runtime and Cost Comparison
+
+| Configuration | Estimated Cost | Median Runtime (ms) | Runtime Reduction |
+|---|---:|---:|---:|
+| Default PostgreSQL plan | 71032.60 | 8931.804 | -- |
+| Exp. 1: Lineitem-driven Hash Join | 169872.89 | 996.315 | 88.85% |
+| Exp. 2: Serial original joins | 83517.73 | 7794.789 | 12.73% |
+
+Both alternative plans have higher estimated costs than
+the default plan, despite achieving lower measured runtimes.
+
+##### Execution Behavior Comparison
+
+| Metric | Default | Exp. 1 | Exp. 2 |
+|---|---:|---:|---:|
+| Workers launched | 2 | 2 | 0 |
+| Lineitem index searches | 2394 | 0 | 798 |
+| Orders index searches | 12008 | 12008 | 12008 |
+| Shared buffer hits | 1114738 | 102926 | 165712 |
+| Shared buffer reads | 487270 | 171486 | 475538 |
+| Total shared buffer accesses | 1602008 | 274412 | 641250 |
+| Temporary blocks read | 2220 | 0 | 987 |
+| Temporary blocks written | 2220 | 0 | 987 |
+| Rows entering final aggregation | 5924 | 5924 | 5924 |
+| Final result rows | 4 | 4 | 4 |
+
+Runtime values represent medians of three measured executions.
+Execution behavior metrics are obtained from individual
+representative measured plans.
+
+The representative baseline execution took 10653.759 ms,
+while the historical baseline median was 8931.804 ms.
+
+##### Key Findings
+
+1. Sequential access can substantially outperform selective
+   indexed access despite examining more tuples.
+
+2. Relatively accurate cardinality estimates do not guarantee
+   that the selected execution plan is the fastest available
+   alternative.
+
+3. Parallel execution is highly effective when expensive work
+   is distributed rather than independently repeated.
+
+4. Eliminating redundant parallel computation alone does not
+   explain the full improvement observed in Q07.
+
+5. PostgreSQL's memoization strategy performs as predicted
+   and is successfully retained across all configurations.
+
+##### Limitations and Next Steps
+
+The comparison currently uses a historical baseline.
+
+The effects of access-path selection, join ordering, join
+methods, and parallel hash-table construction have not been
+independently isolated.
+
+Complete result equivalence must also be verified beyond
+matching result cardinalities.
+
+Further investigation will focus on fresh performance
+measurements, result equivalence, index and sequential scan
+costing, and the costing of parallel join strategies.
+
 ---
 
 ## 8. Cross-Query Findings
 
-This section will collect findings that appear across multiple experiments.
+## 8. Cross-Query Findings
 
-Potential themes include:
+This section synthesizes observations from the five alternative
+execution configurations evaluated across TPC-H Queries 18 and 07.
 
-- cardinality-estimation errors;
-- statistics and data-distribution effects;
-- cost-model assumptions;
+The findings are preliminary and remain subject to fresh
+performance validation, result-equivalence verification, and
+source-code investigation.
+
+### 8.1. Estimated Cost and Actual Performance
+
+| Query | Configuration | Estimated Cost | Median Runtime (ms) | Runtime Reduction |
+|---|---|---:|---:|---:|
+| Q18 | Default | 673454.54 | 10302.192 | -- |
+| Q18 | Sequential subquery scan | 770168.10 | 10378.474 | -0.74% |
+| Q18 | Subquery-first indexed joins | 889761.04 | 6394.593 | 37.93% |
+| Q18 | Serial original joins | 731177.41 | 6609.878 | 35.84% |
+| Q07 | Default | 71032.60 | 8931.804 | -- |
+| Q07 | Lineitem-driven Hash Join | 169872.89 | 996.315 | 88.85% |
+| Q07 | Serial original joins | 83517.73 | 7794.789 | 12.73% |
+
+Four of the five alternative configurations produced lower
+median execution times than their corresponding default plans.
+
+Three configurations exceeded the project's initial 20%
+runtime-improvement threshold for deeper investigation.
+
+The best observed speedups were:
+
+- Q18: approximately 1.61x.
+- Q07: approximately 8.96x.
+
+In both queries, the best-performing alternative received a
+higher estimated cost than the default plan.
+
+PostgreSQL's cost units are not equivalent to milliseconds.
+The relevant observation is that the estimated relative
+ordering of these plans differs from their measured runtime
+ordering under the tested conditions.
+
+### 8.2. Cardinality Estimation
+
+Q18 exhibits a substantial cardinality estimation error in
+its aggregate subquery.
+
+| Metric | Estimated Rows | Actual Rows |
+|---|---:|---:|
+| Q18 qualifying subquery groups | 125605 | 57 |
+| Q07 supplier-nation join | 800 | 798 |
+| Q07 lineitem index lookup | 184 | 182.59 |
+| Q07 supplier branch | 147022 | 145703 |
+
+Q18 overestimates the number of groups satisfying its
+aggregate predicate by approximately 2,204 times.
+
+This error persists across all tested Q18 execution strategies
+and may influence subsequent join and access-path costing.
+
+In contrast, Q07's estimates at the original execution
+bottleneck are relatively accurate.
+
+Nevertheless, Q07 exhibits a substantially larger observed
+performance discrepancy.
+
+These observations suggest that large cardinality estimation
+errors are not a necessary condition for substantial
+cost-performance discrepancies.
+
+The respective contributions of statistics, data distribution,
+selectivity estimation, and cost-model assumptions require
+further implementation-level investigation.
+
+### 8.3. Parallel Execution and Redundant Computation
+
+Both default plans contain expensive inner branches that
+are independently executed by each participating process.
+
+In Q18, each process independently scans and aggregates the
+entire lineitem relation.
+
+In Q07, each process independently performs supplier-driven
+lineitem index searches and constructs a hash table.
+
+Disabling parallelism while preserving the original join
+strategies produces contrasting results:
+
+| Metric | Q18 | Q07 |
+|---|---:|---:|
+| Default median runtime (ms) | 10302.192 | 8931.804 |
+| Serial original runtime (ms) | 6609.878 | 7794.789 |
+| Best alternative runtime (ms) | 6394.593 | 996.315 |
+| Runtime reduction from serial execution | 35.84% | 12.73% |
+| Fraction of best observed runtime savings recovered | 94.5% | 14.3% |
+
+For Q18, serial execution recovers most of the observed
+improvement achieved by the best alternative.
+
+For Q07, serial execution recovers only a small fraction
+of the observed improvement.
+
+These fractions are descriptive comparisons of measured
+runtime savings, not independent causal decompositions.
+
+The results suggest that parallelism placement and the
+distribution of expensive work are more important than
+the presence or absence of parallelism alone.
+
+Q18 benefits from eliminating repeated aggregation, whereas
+Q07 achieves its best performance through parallel sequential
+scanning and cooperative hash-table construction.
+
+### 8.4. Access Paths and Join Strategies
+
+The two case studies demonstrate contrasting trade-offs
+between indexed and sequential access.
+
+In Q18, replacing the ordered index scan with a sequential
+scan substantially reduces scanning work but introduces
+memory-intensive aggregation and sorting operations.
+
+The resulting temporary-file activity appears to offset
+the potential runtime improvement.
+
+In Q07, replacing repeated indexed access with a parallel
+sequential scan substantially reduces shared-buffer accesses,
+despite examining more tuples.
+
+The alternative join strategy also enables cooperative
+hash-table construction and eliminates temporary-file
+activity.
+
+| Metric | Q18 Default | Q18 Best | Q07 Default | Q07 Best |
+|---|---:|---:|---:|---:|
+| Shared buffer accesses | 422971 | 129888 | 1602008 | 274412 |
+| Temporary blocks read | 1875 | 0 | 2220 | 0 |
+| Temporary blocks written | 1881 | 0 | 2220 | 0 |
+
+These observations suggest that access-path selection should
+be understood in the context of subsequent operators,
+including joins, aggregation, sorting, and parallel execution.
+
+Neither sequential scanning nor indexed access is universally
+preferable.
+
+### 8.5. Memory and Temporary-File Activity
+
+The experiments expose the importance of memory-intensive
+execution operators.
+
+Q18's sequential-scan alternative introduces substantial
+temporary-file activity through partial hash aggregation
+and external merge sorting.
+
+Q07's default and serial-original plans use two-batch hash
+tables, while the lineitem-driven alternative uses single-batch
+hash tables and reports no temporary-file activity.
+
+Temporary-file activity is therefore a potentially important
+contributor to performance differences in both queries.
+
+However, memory settings were not independently varied during
+these experiments.
+
+The precise contribution of memory constraints cannot be
+established from the current measurements.
+
+Controlled experiments involving `work_mem` and
+`hash_mem_multiplier` are deferred to future work.
+
+### 8.6. Machine- and Cache-Dependent Behavior
+
+The measurements were collected on a single machine and
+PostgreSQL development build using TPC-H Scale Factor 1.
+
+Observed performance depends on factors including:
+
+- processor and memory characteristics;
+- available PostgreSQL shared buffers;
+- operating-system page caching;
+- index and heap-page access patterns;
+- parallel worker scheduling;
+- available memory for individual execution operators.
+
+Shared-buffer hits and reads provide evidence about database
+block accesses, but do not directly quantify physical disk I/O.
+
+The results should therefore not be generalized to all
+hardware configurations, PostgreSQL versions, or dataset sizes.
+
+### 8.7. Effectiveness of pg_plan_advice
+
+The experiments demonstrate the usefulness of `pg_plan_advice`
+as an investigative tool for PostgreSQL's optimizer.
+
+The extension allows alternative execution strategies to be
+evaluated without modifying the logical SQL query, schema,
+indexes, or database contents.
+
+Its generated advice exposes planner decisions involving:
+
 - join ordering;
-- join algorithm selection;
-- index/access-path selection;
-- parallelism;
-- machine- and cache-dependent behavior.
+- join methods;
+- access paths;
+- memoization;
+- parallel execution.
 
-_To be completed._
+Advice feedback also provides a mechanism for detecting
+incompatible or unsuccessful constraints.
+
+For example, the initial Q18 access-path experiment exposed
+an incompatibility with the original Gather Merge advice.
+
+Removing that constraint allowed PostgreSQL to generate
+a compatible alternative strategy.
+
+All five final alternative configurations successfully
+matched their supplied advice constraints.
+
+The extension is therefore useful not only for constructing
+alternative plans, but also for conducting systematic
+comparisons of optimizer decisions.
+
+### 8.8. Overall Findings
+
+The experimental results support three primary observations:
+
+1. PostgreSQL's estimated plan-cost ordering can differ
+   substantially from measured execution performance under
+   the tested conditions.
+
+2. The effectiveness of an execution strategy depends on
+   interactions between cardinality estimates, access paths,
+   join methods, memory-intensive operations, and the
+   distribution of parallel work.
+
+3. `pg_plan_advice` provides a practical mechanism for
+   investigating these interactions through controlled
+   modifications of planner decisions.
+
+These experiments are exploratory case studies rather than
+an exhaustive evaluation of PostgreSQL's optimizer.
+
+The next phase will validate the observed performance
+differences, verify complete result equivalence, and
+investigate the PostgreSQL source code responsible for
+the relevant planner decisions.
+
+---
 
 ---
 

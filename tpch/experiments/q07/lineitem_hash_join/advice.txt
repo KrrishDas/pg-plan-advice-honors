@@ -1,0 +1,6 @@
+JOIN_ORDER(lineitem (supplier n1) (customer n2 orders))
+HASH_JOIN((supplier n1) n2 (customer n2 orders))
+NESTED_LOOP_PLAIN(orders)
+NESTED_LOOP_MEMOIZE(n1)
+SEQ_SCAN(lineitem customer n2)
+INDEX_SCAN(orders public.idx_orders_custkey supplier public.supplier_pkey n1 public.nation_pkey)

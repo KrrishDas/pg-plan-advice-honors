@@ -1,0 +1,2 @@
+query,experiment,run1_ms,run2_ms,run3_ms,median_ms,status
+q07,lineitem_hash_join,1004.838,990.79,996.315,996.315,success
