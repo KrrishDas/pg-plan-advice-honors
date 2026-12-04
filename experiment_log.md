@@ -1525,8 +1525,6 @@ costing, and the costing of parallel join strategies.
 
 ## 8. Cross-Query Findings
 
-## 8. Cross-Query Findings
-
 This section synthesizes observations from the five alternative
 execution configurations evaluated across TPC-H Queries 18 and 07.
 
