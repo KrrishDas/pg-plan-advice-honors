@@ -1,0 +1,13 @@
+       relname        | relpages |  reltuples   
+----------------------+----------+--------------
+ lineitem             |   112600 | 6.000664e+06
+ idx_lineitem_suppkey |     5203 | 6.000664e+06
+(2 rows)
+
+  attname   | n_distinct |  correlation  
+------------+------------+---------------
+ l_orderkey |     376816 |             1
+ l_suppkey  |      10013 | -0.0013945384
+ l_shipdate |       2507 |  0.0027030103
+(3 rows)
+
