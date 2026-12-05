@@ -1096,6 +1096,13 @@ planner costing require further investigation.
   costing and estimation behavior have not yet been
   established.
 
+> **Post-validation note:** The subsequent validation
+> experiment did not reproduce the initial Q18 median
+> runtime improvements. The measurements above are retained
+> as historical exploratory results. See Sections 8.9 and
+> 8.10 for the validated performance comparison and revised
+> conclusions.
+
 ### Query 07 — Access-Path Selection and Parallel Hash Joins
 
 #### Goal
@@ -1521,6 +1528,13 @@ Further investigation will focus on fresh performance
 measurements, result equivalence, index and sequential scan
 costing, and the costing of parallel join strategies.
 
+> **Post-validation note:** Fresh interleaved measurements
+> reproduced the substantial performance improvement of
+> the lineitem-driven Hash Join alternative, achieving an
+> 88.19% runtime reduction and an 8.47x speedup.
+> Complete result equivalence was also verified.
+> See Sections 8.9 and 8.10.
+
 ---
 
 ## 8. Cross-Query Findings
@@ -1528,9 +1542,13 @@ costing, and the costing of parallel join strategies.
 This section synthesizes observations from the five alternative
 execution configurations evaluated across TPC-H Queries 18 and 07.
 
-The findings are preliminary and remain subject to fresh
-performance validation, result-equivalence verification, and
-source-code investigation.
+Sections 8.1–8.8 document findings from the initial exploratory
+experiments, which compared alternative configurations against
+previously collected baseline measurements.
+
+Section 8.9 presents subsequent performance validation and
+result-equivalence verification, while Section 8.10 revises the
+overall conclusions in light of the validation results.
 
 ### 8.1. Estimated Cost and Actual Performance
 
@@ -1770,7 +1788,461 @@ differences, verify complete result equivalence, and
 investigate the PostgreSQL source code responsible for
 the relevant planner decisions.
 
+### 8.9. Performance Validation and Result Verification
+
+#### Objective
+
+The initial experiments compared alternative execution plans
+against previously collected default baseline measurements.
+
+Although this methodology identified promising alternative
+configurations, differences in runtime conditions between
+measurement sessions could influence the observed improvements.
+
+A separate validation experiment was therefore conducted to:
+
+- evaluate the reproducibility of the observed performance
+  improvements;
+- compare default and alternative plans under more comparable
+  runtime conditions;
+- verify complete query result equivalence;
+- record relevant PostgreSQL configuration parameters.
+
+The validation was conducted on December 4, 2026.
+
+#### Validation Methodology
+
+A dedicated validation script was developed:
+
+[`validate_experiments.py`](scripts/validate_experiments.py)
+
+All seven configurations were evaluated:
+
+- Q18 default and three alternative configurations;
+- Q07 default and two alternative configurations.
+
+Each configuration received one warm-up execution followed
+by three measured executions.
+
+Unlike the initial experiments, measurements were interleaved
+using rotating execution orders.
+
+For example, Q07 used the following measured execution order:
+
+| Round | First | Second | Third |
+|---|---|---|---|
+| 1 | Default | Hash Join | Serial original |
+| 2 | Hash Join | Serial original | Default |
+| 3 | Serial original | Default | Hash Join |
+
+This methodology reduces systematic measurement-order bias
+but does not eliminate differences in caching, system load,
+or other runtime conditions.
+
+For Q18, three measured rounds across four configurations
+provide only a partial rotation of the execution order.
+
+All measured configurations use identical instrumentation:
+
+```sql
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS, PLAN_ADVICE)
+```
+
+The validation script checks:
+
+- successful SQL execution;
+- expected advice feedback counts;
+- successful matching of all supplied advice constraints;
+- absence of disabled plan nodes;
+- availability of execution-time measurements.
+
+Historical experimental results are preserved separately
+from the validation results.
+
+[Validation script](scripts/validate_experiments.py)
+
+[Validation results](tpch/results/sf1/validation/)
+
+#### PostgreSQL Configuration
+
+The validation was performed using PostgreSQL 20devel
+on an Apple Silicon ARM64 machine.
+
+Relevant configuration parameters were recorded:
+
+| Parameter | Value |
+|---|---:|
+| shared_buffers | 128 MiB |
+| effective_cache_size | 4 GiB |
+| work_mem | 4 MiB |
+| hash_mem_multiplier | 2 |
+| seq_page_cost | 1.0 |
+| random_page_cost | 4.0 |
+| cpu_tuple_cost | 0.01 |
+| cpu_index_tuple_cost | 0.005 |
+| cpu_operator_cost | 0.0025 |
+| parallel_setup_cost | 1000 |
+| parallel_tuple_cost | 0.1 |
+| max_parallel_workers | 8 |
+| max_parallel_workers_per_gather | 2 |
+| parallel_leader_participation | on |
+| jit | off |
+
+The `effective_cache_size` parameter represents a planner
+assumption about available caching rather than allocated
+cache memory.
+
+[Validation metadata](tpch/results/sf1/validation/metadata.txt)
+
+#### Fresh Performance Measurements
+
+| Query | Configuration | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) | Median (ms) |
+|---|---|---:|---:|---:|---:|
+| Q18 | Default | 10648.174 | 7960.348 | 7925.855 | 7960.348 |
+| Q18 | Sequential subquery scan | 10289.442 | 10231.403 | 7626.011 | 10231.403 |
+| Q18 | Subquery-first indexed joins | 9153.300 | 8814.826 | 6930.620 | 8814.826 |
+| Q18 | Serial original joins | 9633.466 | 8612.747 | 7193.864 | 8612.747 |
+| Q07 | Default | 8376.299 | 12611.715 | 8188.304 | 8376.299 |
+| Q07 | Lineitem-driven Hash Join | 989.212 | 1078.032 | 982.252 | 989.212 |
+| Q07 | Serial original joins | 6867.575 | 7309.630 | 6237.227 | 6867.575 |
+
+[Performance summary](tpch/results/sf1/validation/performance_summary.csv)
+
+#### Historical and Fresh Performance Comparison
+
+| Query | Configuration | Historical Median (ms) | Fresh Median (ms) | Historical Reduction | Fresh Reduction |
+|---|---|---:|---:|---:|---:|
+| Q18 | Default | 10302.192 | 7960.348 | -- | -- |
+| Q18 | Sequential subquery scan | 10378.474 | 10231.403 | -0.74% | -28.53% |
+| Q18 | Subquery-first indexed joins | 6394.593 | 8814.826 | 37.93% | -10.73% |
+| Q18 | Serial original joins | 6609.878 | 8612.747 | 35.84% | -8.20% |
+| Q07 | Default | 8931.804 | 8376.299 | -- | -- |
+| Q07 | Lineitem-driven Hash Join | 996.315 | 989.212 | 88.85% | 88.19% |
+| Q07 | Serial original joins | 7794.789 | 6867.575 | 12.73% | 18.01% |
+
+Runtime reductions are calculated relative to the default
+median within the corresponding measurement session.
+
+Negative reductions indicate slower execution.
+
+#### Q07: Reproducible Performance Improvement
+
+The lineitem-driven Hash Join alternative reproduces the
+substantial performance improvement observed during the
+initial experiments.
+
+| Metric | Historical | Fresh |
+|---|---:|---:|
+| Default median (ms) | 8931.804 | 8376.299 |
+| Alternative median (ms) | 996.315 | 989.212 |
+| Runtime reduction | 88.85% | 88.19% |
+| Speedup | 8.96x | 8.47x |
+
+The alternative median changes by less than 1% between
+the two measurement sessions.
+
+All three fresh executions of the alternative complete
+in approximately one second, despite considerable
+variability in default-plan execution times.
+
+The serial original configuration also produces a lower
+median runtime than the fresh default configuration,
+but remains substantially slower than the lineitem-driven
+Hash Join alternative.
+
+These results provide evidence that the substantial Q07
+performance improvement is reproducible under the tested
+conditions.
+
+The individual contributions of sequential access, join
+selection, parallel execution, and hash-table construction
+remain to be independently isolated.
+
+Q07 therefore becomes the primary reproducible performance
+case study of the investigation.
+
+#### Q18: Performance Variability and Non-Reproduced Improvement
+
+The substantial Q18 runtime improvements observed during
+the initial experiments were not reproduced in the fresh
+median-based comparison.
+
+The default median decreased from 10302.192 ms to
+7960.348 ms.
+
+Meanwhile, the median execution times of both serial
+alternatives increased.
+
+None of the three alternative configurations outperformed
+the fresh default median.
+
+However, examination of individual measurements reveals
+that the indexed-join and serial-original alternatives
+both outperform the default in rounds 1 and 3.
+
+The relative performance ranking is therefore not stable
+across individual rounds or measurement sessions.
+
+Because execution order varies between rounds, these
+observations should not be interpreted as fully controlled
+paired comparisons.
+
+#### Q18 Execution Plan Consistency
+
+The measured validation plans were inspected to determine
+whether changes in planner decisions explain the observed
+runtime variability.
+
+| Metric | Historical | Fresh |
+|---|---:|---:|
+| Default estimated total cost | 673454.54 | 673454.54 |
+| Indexed joins estimated total cost | 889761.04 | 889761.04 |
+| Serial original estimated total cost | 731177.41 | 731177.41 |
+| Default workers launched | 2 | 2 |
+| Default subquery loops | 3 | 3 |
+| Serial subquery loops | 1 | 1 |
+| Estimated qualifying subquery groups | 125605 | 125605 |
+| Actual qualifying subquery groups | 57 | 57 |
+
+The inspected plan structures, cost estimates, cardinalities,
+and parallel worker participation remain consistent.
+
+The default plan continues to independently execute the
+expensive subquery across three participating processes.
+
+Both serial alternatives continue to execute the subquery
+only once.
+
+Despite these consistent execution strategies, the underlying
+index scan and aggregation completion times vary substantially.
+
+##### Subquery Index Scan Completion Times
+
+| Configuration | Historical Representative (ms) | Fresh Run 1 (ms) | Fresh Run 2 (ms) | Fresh Run 3 (ms) |
+|---|---:|---:|---:|---:|
+| Default | 5426.860 | 5722.332 | 4235.407 | 4239.733 |
+| Indexed joins | 3270.868 | 4758.705 | 4488.072 | 3838.972 |
+| Serial original | 3139.523 | 4634.014 | 4312.541 | 3619.548 |
+
+##### Subquery GroupAggregate Completion Times
+
+| Configuration | Historical Representative (ms) | Fresh Run 1 (ms) | Fresh Run 2 (ms) | Fresh Run 3 (ms) |
+|---|---:|---:|---:|---:|
+| Default | 9922.317 | 10243.040 | 7636.395 | 7620.471 |
+| Indexed joins | 6345.200 | 9109.023 | 8768.109 | 6885.078 |
+| Serial original | 6120.685 | 8943.608 | 8105.412 | 6675.781 |
+
+These are inclusive node completion times, averaged across
+execution loops where applicable. They are not independent
+operator runtimes and should not be summed.
+
+The observed variability is concentrated substantially
+within the expensive subquery operations, despite consistent
+row counts and execution strategies.
+
+Potential contributors include:
+
+- PostgreSQL shared-buffer cache conditions;
+- operating-system page caching;
+- CPU utilization and scheduling;
+- memory pressure;
+- background system activity;
+- differences in measurement ordering.
+
+These factors were not independently measured or controlled,
+so the precise cause of the runtime variability remains
+unresolved.
+
+The Q18 results also demonstrate that reducing total
+computational work does not necessarily reduce wall-clock
+execution time.
+
+Although the default plan performs approximately three
+times as many subquery row visits, the participating
+processes execute concurrently and may benefit from
+shared cached pages.
+
+The original observations about redundant computation,
+aggregation spills, and cardinality estimation remain valid.
+
+However, the validation does not establish a reproducible
+runtime advantage for any Q18 alternative.
+
+#### Complete Result-Equivalence Verification
+
+Successful execution under `EXPLAIN ANALYZE` does not
+independently establish the correctness of returned values,
+because the query results are not returned to the client.
+
+A separate result-verification procedure was therefore
+implemented.
+
+For each configuration:
+
+1. Load `pg_plan_advice`.
+2. Apply the corresponding advice, or empty advice for
+   the default configuration.
+3. Generate and validate the execution plan.
+4. Execute the original SQL query without EXPLAIN.
+5. Save the complete query output as CSV.
+6. Compare the output against the corresponding default
+   query result.
+
+The comparison uses a multiset of result records, preserving
+duplicate rows while ignoring differences in output ordering.
+
+This line-based comparison is appropriate for the single-line
+CSV records produced by the two tested queries.
+
+Expected result cardinalities are also independently checked.
+
+| Query | Configuration | Expected Rows | Actual Rows | Matches Default | Status |
+|---|---|---:|---:|---|---|
+| Q18 | Default | 57 | 57 | True | PASS |
+| Q18 | Sequential subquery scan | 57 | 57 | True | PASS |
+| Q18 | Subquery-first indexed joins | 57 | 57 | True | PASS |
+| Q18 | Serial original joins | 57 | 57 | True | PASS |
+| Q07 | Default | 4 | 4 | True | PASS |
+| Q07 | Lineitem-driven Hash Join | 4 | 4 | True | PASS |
+| Q07 | Serial original joins | 4 | 4 | True | PASS |
+
+All seven configurations passed verification.
+
+All five alternative configurations returned complete
+query results equivalent to their corresponding default
+configurations.
+
+[Verification summary](tpch/results/sf1/validation/verification_summary.csv)
+
+The complete result outputs and verification plans are
+preserved within the corresponding validation directories.
+
+This establishes result equivalence between the tested
+execution strategies. It does not independently establish
+correctness against official TPC-H reference answers.
+
+The verification plan is generated immediately before
+the result-producing SELECT in the same session with
+identical advice settings.
+
+#### Validation Limitations
+
+- Only three measured executions per configuration were
+  performed in each measurement session.
+- The experiments do not establish statistical significance.
+- Rotating execution order reduces but does not eliminate
+  cache-related measurement bias.
+- System load, CPU frequency, and physical I/O were not
+  independently monitored.
+- Experiments were conducted on a general-purpose machine
+  rather than a dedicated benchmarking server.
+- Complete result equivalence was checked against default
+  execution rather than official reference answers.
+- The experiments are limited to one PostgreSQL development
+  build and TPC-H Scale Factor 1.
+- The precise cause of Q18's runtime variability remains
+  unresolved.
+
+Both successful and unsuccessful validation outcomes are
+retained to avoid selectively reporting favorable results.
+
 ---
+
+### 8.10. Revised Cross-Query Conclusions
+
+The validation results refine the findings from the initial
+exploratory experiments.
+
+| Finding | Q18 | Q07 |
+|---|---|---|
+| Initial best alternative speedup | 1.61x | 8.96x |
+| Fresh best alternative speedup | 0.92x | 8.47x |
+| Substantial improvement reproduced | No | Yes |
+| Complete result equivalence | Verified | Verified |
+| Cardinality estimates at original bottleneck | Highly inaccurate | Relatively accurate |
+| Primary execution issue investigated | Repeated aggregation | Repeated indexed access |
+| Final performance conclusion | Runtime-sensitive | Reproducible improvement |
+
+The investigation supports the following conclusions:
+
+1. **Estimated plan costs can disagree substantially with
+   measured execution performance.**
+
+   Q07 provides a reproducible example in which PostgreSQL
+   assigns a substantially higher estimated cost to an
+   alternative plan that executes more than eight times
+   faster under the tested conditions.
+
+2. **Cardinality estimation errors are not the only potential
+   source of inefficient planner decisions.**
+
+   Q18 exhibits approximately 2,204-fold overestimation
+   of qualifying subquery groups.
+
+   Q07 exhibits relatively accurate cardinality estimates
+   at its original execution bottleneck, yet demonstrates
+   a substantially larger reproducible performance discrepancy.
+
+3. **Parallel execution must be evaluated in the context
+   of the work being distributed or repeated.**
+
+   Both default plans independently execute expensive
+   inner branches across participating processes.
+
+   However, reducing repeated work does not necessarily
+   guarantee lower wall-clock execution time.
+
+4. **Access-path and join decisions interact with subsequent
+   execution operators.**
+
+   Sequential access introduces expensive aggregation and
+   sorting operations in Q18, while supporting a highly
+   effective parallel Hash Join strategy in Q07.
+
+5. **Performance validation is essential.**
+
+   Q18 demonstrates that substantial improvements observed
+   against historical baselines may not reproduce under
+   fresh, more comparable measurements.
+
+   The initial Q18 runtime reductions are therefore treated
+   as exploratory observations rather than established
+   performance improvements.
+
+6. **pg_plan_advice is an effective tool for controlled
+   optimizer investigation.**
+
+   The extension enabled alternative physical execution
+   strategies to be constructed, inspected, and evaluated
+   without modifying the original SQL queries or database
+   schema.
+
+   All five tested alternative configurations successfully
+   matched their supplied advice and produced equivalent
+   query results.
+
+#### Transition to Source-Code Investigation
+
+The experimental phase is complete.
+
+Further investigation will focus on the PostgreSQL
+implementation responsible for the observed planner decisions:
+
+- index scan and sequential scan costing;
+- Nested Loop and Hash Join costing;
+- parallel path costing and repeated inner-plan execution;
+- grouped-result and aggregate-predicate selectivity
+  estimation.
+
+Q07 will serve as the primary reproducible performance
+case study.
+
+Q18 will serve as a complementary investigation of
+cardinality estimation, parallel execution, aggregation
+trade-offs, and performance variability.
+
+No additional alternative execution configurations are
+planned within the current project scope.
 
 ---
 
