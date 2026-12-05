@@ -2248,25 +2248,636 @@ planned within the current project scope.
 
 ## 9. PostgreSQL Source-Code Investigation
 
-Planner source code will be inspected when needed to connect observed experimental behavior to PostgreSQL's implementation.
+### 9.1. Objective and Scope
 
-Initial areas of interest include:
+Following the experimental and validation phases, the
+PostgreSQL source code was examined to identify implementation
+details relevant to the observed planner decisions.
 
-```text
-set_base_rel_pathlist()
-standard_join_search()
+The investigation focuses on:
+
+- sequential and index scan costing;
+- cache-aware page-fetch estimation;
+- Nested Loop and Hash Join costing;
+- parallel execution costing;
+- aggregate cardinality and predicate selectivity estimation.
+
+Q07 serves as the primary reproducible performance case
+study, while Q18 provides a complementary investigation
+of cardinality estimation and parallel execution.
+
+The objective is to connect measured execution behavior
+to the optimizer implementation, rather than modify
+PostgreSQL or establish a complete causal explanation
+for every performance discrepancy.
+
+### 9.2. Relevant Source Files
+
+All local source-code references correspond to PostgreSQL
+20devel at commit:
+
+590b8e89a53a4637b07cf5f4ccb290d4c29ec3b7
+
+The source commit matches the version used for the
+experimental environment. No tracked source modifications
+were reported by `git diff --stat` during the final inspection.
+
+Relevant implementation locations include:
+
+- `planner.c`, lines 4005-4012: ordinary GROUP BY
+  cardinality estimation.
+- `costsize.c`, lines 2986-3002: application of HAVING
+  predicate selectivity to aggregate output cardinality.
+- `costsize.c`, lines 781-787: interpolation between
+  correlated and uncorrelated index-access costs.
+
+| Source File | Relevant Functions |
+|---|---|
+| `src/backend/optimizer/path/costsize.c` | `cost_seqscan`, `cost_index`, `index_pages_fetched`, `get_parallel_divisor`, `initial_cost_nestloop`, `initial_cost_hashjoin`, `cost_agg` |
+| `src/backend/optimizer/plan/planner.c` | `get_number_of_groups` |
+| `src/backend/utils/adt/selfuncs.c` | `estimate_num_groups`, `scalarineqsel_wrapper` |
+| `src/include/utils/selfuncs.h` | `DEFAULT_INEQ_SEL` |
+
+Public PostgreSQL source documentation is used as
+supplementary evidence where necessary.
+
+### 9.3. Relation Statistics
+
+The PostgreSQL catalogs were inspected to retrieve relation
+size estimates, distinct-value estimates, and physical
+correlation statistics.
+
+No statistics were modified during this investigation.
+
+| Relation | Pages | Estimated Tuples |
+|---|---:|---:|
+| lineitem | 112600 | 6000664 |
+| idx_lineitem_suppkey | 5203 | 6000664 |
+
+| Column | Estimated Distinct Values | Correlation |
+|---|---:|---:|
+| l_orderkey | 376816 | 1.0 |
+| l_suppkey | 10013 | -0.0013945384 |
+| l_shipdate | 2507 | 0.0027030103 |
+
+The lineitem relation exhibits strong physical correlation
+with its order key but almost no correlation with its
+supplier key.
+
+These statistics are relevant to the ordered primary-key
+scan in Q18 and the supplier-driven index scans in Q07.
+
+[Relation statistics](tpch/results/sf1/source_analysis/relation_statistics.txt)
+
+### 9.4. Sequential Scan Costing
+
+#### Implementation
+
+The `cost_seqscan()` function calculates sequential scan
+cost using separate disk and CPU components.
+
+The estimated disk cost is calculated as:
+
+```c
+disk_run_cost = spc_seq_page_cost * baserel->pages;
 ```
 
-and related path-generation, costing, and join-search functions.
+The CPU cost includes tuple processing and restriction
+predicate evaluation:
 
-For each source-code investigation, this section will record:
+```c
+cpu_per_tuple = cpu_tuple_cost + qpqual_cost.per_tuple;
+cpu_run_cost = cpu_per_tuple * baserel->tuples;
+```
 
-- the planner behavior being investigated;
-- the relevant source location;
-- the role of the function or data structure;
-- how the implementation relates to the observed execution plans.
+Target-list evaluation costs are additionally included
+when applicable.
 
-_To be completed._
+For parallel scans, CPU costs are divided by a parallel
+divisor, but estimated disk costs remain unchanged.
+
+The implementation assumes that existing operating-system
+prefetching limits the additional amortization of I/O
+costs through parallel execution.
+
+#### Parallel Divisor
+
+The `get_parallel_divisor()` function incorporates the
+number of planned workers and an estimated contribution
+from the leader process.
+
+The leader contribution is calculated as:
+
+```c
+leader_contribution = 1.0 - (0.3 * path->parallel_workers);
+```
+
+With two parallel workers and leader participation enabled:
+
+    parallel_divisor = 2 + (1 - 0.3 * 2)
+                     = 2.4
+
+#### Q07 Numerical Reconstruction
+
+The alternative Q07 plan reports:
+
+```text
+Parallel Seq Scan on lineitem
+(cost=0.00..150104.15 rows=766736 width=24)
+```
+
+Relevant statistics and configuration parameters:
+
+| Parameter | Value |
+|---|---:|
+| Estimated relation pages | 112600 |
+| Estimated relation tuples | 6000664 |
+| seq_page_cost | 1.0 |
+| cpu_tuple_cost | 0.01 |
+| cpu_operator_cost | 0.0025 |
+| Parallel divisor | 2.4 |
+
+The shipping-date restriction contains two comparison
+operations.
+
+The estimated scan cost can therefore be reconstructed:
+
+    Disk cost = 112600 * 1.0
+              = 112600.00
+
+    CPU cost per tuple = 0.01 + 2 * 0.0025
+                       = 0.015
+
+    Parallel CPU cost = (6000664 * 0.015) / 2.4
+                      = 37504.15
+
+    Total scan cost = 112600.00 + 37504.15
+                    = 150104.15
+
+| Metric | Cost |
+|---|---:|
+| Reconstructed total cost | 150104.15 |
+| Reported total cost | 150104.15 |
+| Difference at displayed precision | 0.00 |
+
+Approximately 75% of the sequential scan's estimated cost
+is attributable to the disk-cost component.
+
+This reconstruction establishes a direct connection between
+the PostgreSQL implementation and the observed Q07 plan cost.
+
+It does not independently establish whether the underlying
+disk-cost assumptions accurately represent runtime behavior
+on the experimental machine.
+
+### 9.5. Index Scan and Cache-Aware Costing
+
+#### Repeated Index Scans
+
+The `cost_index()` function accounts for repeated index
+scans by estimating page fetches across multiple executions.
+
+For the uncorrelated-access case, the estimated number of
+tuple fetches is multiplied by the scan loop count before
+calling `index_pages_fetched()`.
+
+The resulting I/O cost is divided by the loop count to
+obtain an average estimated cost per scan.
+
+```c
+pages_fetched = index_pages_fetched(
+    tuples_fetched * loop_count,
+    baserel->pages,
+    (double) index->pages,
+    root
+);
+
+max_IO_cost =
+    (pages_fetched * spc_random_page_cost) / loop_count;
+```
+
+Source location: `costsize.c`, approximately lines 670-712
+in the experimental source version.
+
+This accounts for potential page reuse across repeated
+index scans rather than treating every scan as an
+independent uncached operation.
+
+#### Page-Fetch Estimation
+
+The `index_pages_fetched()` function implements a
+Mackert-Lohman page-fetch estimation model.
+
+The estimated cache capacity available to a relation is
+calculated using its share of competing relation and
+index pages:
+
+    b = effective_cache_size * T / total_pages
+
+Where:
+
+- T is the relation size in pages;
+- total_pages represents estimated competing pages;
+- b represents the estimated cache allocation.
+
+When the estimated cache allocation can accommodate the
+relation, the page-fetch estimate is based on:
+
+    pages_fetched = (2 * T * tuples_fetched)
+                    / (2 * T + tuples_fetched)
+
+The estimate is rounded and capped at the relation size
+in this branch of the model.
+
+A separate piecewise calculation is used when the relation
+exceeds its estimated cache allocation.
+
+Source location: `costsize.c`, lines 898-951.
+
+The experimental configuration uses an effective cache
+size of 4 GiB and PostgreSQL shared buffers of 128 MiB.
+
+Effective cache size represents a planner assumption
+about available caching, rather than allocated memory
+or a measurement of the current cache state.
+
+#### Physical Correlation
+
+The index-costing implementation interpolates between
+correlated and uncorrelated heap-access cost estimates:
+
+    IO_cost = max_IO_cost
+              + correlation^2
+              * (min_IO_cost - max_IO_cost)
+
+The supplier-key column has an observed correlation of
+approximately -0.001395, making its squared correlation
+approximately 0.000001945.
+
+Its single-column B-tree index therefore corresponds
+closely to the uncorrelated-access costing case.
+
+The planner explicitly considers physical access locality.
+
+#### Interpretation for Q07
+
+The original Q07 plan estimates an individual supplier-driven
+lineitem index scan at a total cost of 60.99.
+
+The source inspection demonstrates that PostgreSQL accounts
+for repeated scans, potential cache reuse, random page
+costs, and physical correlation.
+
+Consequently, the observed performance discrepancy cannot
+be attributed simply to the absence of these mechanisms.
+
+Instead, the results suggest a potential limitation in how
+the combined estimation assumptions represent the workload
+and its runtime conditions.
+
+The experiments did not independently vary effective
+cache size, random page cost, or other costing parameters.
+
+The exact index scan cost and its individual components
+were not fully reconstructed.
+
+### 9.6. Nested Loop Costing
+
+The `initial_cost_nestloop()` function includes repeated
+execution of the inner path when estimating join costs.
+
+For ordinary joins, the implementation includes:
+
+```c
+run_cost += inner_run_cost;
+
+if (outer_path_rows > 1)
+    run_cost += (outer_path_rows - 1)
+                * inner_rescan_run_cost;
+```
+
+A simplified representation is:
+
+    Join cost = outer path cost
+                + inner path cost
+                + repeated inner rescan costs
+                + join processing costs
+
+In the original Q07 supplier branch, PostgreSQL estimates:
+
+| Component | Estimated Value |
+|---|---:|
+| Qualifying suppliers | 800 |
+| Supplier-nation branch cost | 744.96 |
+| Individual lineitem index scan cost | 60.99 |
+| Complete supplier branch cost | 51008.94 |
+
+Using displayed costs as an approximation:
+
+    744.96 + 800 * 60.99 = 49536.96
+
+This illustrates how the estimated individual index scan
+cost contributes to the larger Nested Loop estimate.
+
+It is not an exact cost reconstruction because rescan
+costing and additional join CPU costs must also be
+accounted for.
+
+The implementation explicitly includes repeated inner
+execution rather than ignoring it.
+
+### 9.7. Hash Join and Parallel Hash Costing
+
+#### Hash Construction
+
+The `initial_cost_hashjoin()` function includes the cost
+of producing the complete inner relation in the startup
+cost of the join.
+
+It additionally charges CPU costs for evaluating hash
+functions and inserting tuples into the hash table.
+
+```c
+startup_cost += outer_path->startup_cost;
+startup_cost += inner_path->total_cost;
+
+startup_cost +=
+    (cpu_operator_cost * num_hashclauses
+     + cpu_tuple_cost)
+    * inner_path_rows;
+```
+
+Source location: `costsize.c`, lines 4358-4375.
+
+#### Q07 Supplier Hash Join Reconstruction
+
+The alternative Q07 plan reports:
+
+```text
+Hash Join (cost=754.96..154346.96 rows=61259)
+```
+
+The estimated inner relation contains 800 rows and has
+a total cost of 744.96.
+
+There is one hash condition, while the outer sequential
+scan has a startup cost of zero.
+
+    Startup cost = 0 + 744.96
+                   + 800 * (0.0025 + 0.01)
+
+                 = 754.96
+
+This exactly reproduces the reported startup cost.
+
+#### Q07 Parallel Hash Join Reconstruction
+
+The higher-level Parallel Hash Join reports:
+
+```text
+Parallel Hash Join
+(cost=13963.63..167832.57 rows=2549)
+```
+
+The outer Hash Join has a startup cost of 754.96.
+
+The customer-orders inner path has a total cost of
+12583.67 and an estimated per-participant row count
+of 50000.
+
+    Startup cost = 754.96 + 12583.67
+                   + 50000 * (0.0025 + 0.01)
+
+                 = 13963.63
+
+This also exactly reproduces the reported startup cost.
+
+#### Parallel Hash-Table Sizing
+
+For a shared parallel hash table, the implementation
+recovers the estimated total inner cardinality by
+reversing the parallel row-count adjustment:
+
+```c
+if (parallel_hash)
+    inner_path_rows_total *=
+        get_parallel_divisor(inner_path);
+```
+
+The resulting cardinality is used by
+`ExecChooseHashTableSize()`.
+
+The parallel hash flag allows combined hash memory
+to be considered during sizing.
+
+When multiple batches are estimated, the costing
+implementation additionally charges for temporary
+page reads and writes.
+
+The observed Q07 execution behavior is consistent
+with the importance of hash-table memory requirements.
+
+| Metric | Default | Alternative |
+|---|---:|---:|
+| Main hash construction | Independent | Shared parallel |
+| Actual hash batches | 2 | 1 |
+| Temporary blocks read | 2220 | 0 |
+| Temporary blocks written | 2220 | 0 |
+
+The source confirms that PostgreSQL explicitly models
+hash-table batching and incorporates parallel hash-table
+sizing.
+
+The absence of batching in the alternative may contribute
+to its improved runtime, but its independent contribution
+was not measured.
+
+### 9.8. Q18 Aggregate Cardinality Estimation
+
+#### Group Count Estimation
+
+The planner obtains estimated group counts through
+`get_number_of_groups()` and `estimate_num_groups()`.
+
+For Q18, the relevant grouping expression is `l_orderkey`.
+
+The PostgreSQL catalog reports an estimated distinct-value
+count of 376816, compared with 1500000 actual groups.
+
+The base relation's tuple count is relatively accurate,
+but the estimated number of distinct order groups is
+substantially lower than the observed count.
+
+#### HAVING Predicate Selectivity
+
+The aggregate subquery contains the following restriction:
+
+```sql
+HAVING SUM(l_quantity) > 300
+```
+
+PostgreSQL's default scalar inequality selectivity is
+defined in `src/include/utils/selfuncs.h`:
+
+```c
+#define DEFAULT_INEQ_SEL 0.3333333333333333
+```
+
+The `scalarineqsel_wrapper()` function uses this fallback
+when suitable restriction information cannot be obtained.
+
+The aggregation-costing implementation applies estimated
+HAVING selectivity to the estimated number of groups.
+
+The observed Q18 estimate can be reconstructed as:
+
+    Estimated qualifying groups
+        = round(376816 * 0.3333333333333333)
+        = 125605
+
+This matches the cardinality estimate reported by
+all tested Q18 configurations.
+
+| Component | Estimated | Actual |
+|---|---:|---:|
+| Input tuples | 6000664 | 6001215 |
+| Distinct groups | 376816 | 1500000 |
+| HAVING selectivity | 33.333% (inferred) | 0.0038% |
+| Qualifying groups | 125605 | 57 |
+
+The numerical reconstruction strongly suggests that
+the observed cardinality error arises from a combination
+of underestimated distinct group counts and default
+aggregate-predicate selectivity.
+
+The resulting qualifying-group estimate is approximately
+2204 times larger than the actual result.
+
+The exact runtime function-call sequence was not traced
+using a debugger, so the specific fallback execution
+path remains an inference supported by the source code
+and matching numerical estimates.
+
+#### Influence on Join Selection
+
+The large overestimation of qualifying order groups may
+make repeated indexed joins appear more expensive than
+they would be with the actual cardinality.
+
+This provides a plausible explanation for the high
+estimated cost of the subquery-first indexed join
+configuration.
+
+However, the fresh performance measurements did not
+establish a reproducible runtime improvement for Q18.
+
+The cardinality estimation finding should therefore
+be distinguished from the performance conclusions.
+
+### 9.9. Parallel Execution and Repeated Inner Work
+
+The source-code investigation confirms that PostgreSQL
+adjusts parallel path costs and cardinalities using
+an estimated parallel divisor.
+
+It also distinguishes ordinary hash-table construction
+from shared parallel hash construction.
+
+Both original experimental plans contain expensive inner
+branches that execute independently across participating
+processes.
+
+In Q18, the complete lineitem aggregation executes three
+times in the original parallel plan.
+
+In Q07, the supplier-driven index scans and hash-table
+construction are repeated across participating processes.
+
+The successful Q07 alternative distributes the expensive
+lineitem scan while retaining parallel execution.
+
+The estimated plan costs should not be interpreted as
+aggregate resource consumption summed across all processes.
+
+Concurrent execution and shared cache reuse can affect
+wall-clock performance differently from total work.
+
+The source inspection does not establish that PostgreSQL
+incorrectly omits the cost of repeated inner execution.
+
+It instead identifies the relevant costing mechanisms
+and their simplifying assumptions.
+
+### 9.10. Summary of Implementation-Level Findings
+
+Three plan-cost components were exactly reconstructed
+at the precision displayed by EXPLAIN:
+
+| Plan Node | Cost Component | Reconstructed | Reported |
+|---|---|---:|---:|
+| Q07 Parallel Seq Scan | Total cost | 150104.15 | 150104.15 |
+| Q07 supplier Hash Join | Startup cost | 754.96 | 754.96 |
+| Q07 Parallel Hash Join | Startup cost | 13963.63 | 13963.63 |
+
+A fourth numerical reconstruction provides strong evidence
+for the observed Q18 cardinality estimate:
+
+    376816 * DEFAULT_INEQ_SEL = 125605.33
+
+The source-code investigation establishes that PostgreSQL
+incorporates:
+
+- relation size and tuple-processing costs;
+- parallel CPU-cost adjustments;
+- estimated cache reuse across repeated scans;
+- physical correlation of indexed access;
+- repeated inner-path execution costs;
+- hash-table construction and batching;
+- group cardinality and predicate selectivity estimation.
+
+The observed performance discrepancies are therefore
+not attributable simply to the absence of these mechanisms.
+
+Q07 suggests that the combined cost-model and cardinality
+assumptions may not adequately represent the relative
+runtime performance of particular execution strategies
+under the tested conditions.
+
+Q18 demonstrates a substantial cardinality estimation
+error and highlights the distinction between reducing
+total execution work and improving measured wall-clock
+runtime.
+
+### 9.11. Limitations
+
+The investigation does not claim to identify a specific
+PostgreSQL optimizer bug.
+
+The following limitations remain:
+
+- No optimizer functions were instrumented or modified.
+- The exact internal runtime call paths were not traced.
+- Individual cost-model parameters were not independently
+  varied.
+- The complete Q07 index scan and join costs were not
+  reconstructed.
+- The individual contributions of access paths, join
+  methods, caching, memory, and parallel execution remain
+  incompletely isolated.
+- The unrestricted planner's complete path search and
+  pruning behavior was not traced.
+- Q18's initial performance improvement did not reproduce
+  during validation.
+
+The source-code findings provide implementation-level
+context and plausible mechanisms for the observations,
+rather than a complete causal attribution.
+
+The experimental and source-code investigations are
+complete within the scope of the project.
+
+The remaining work is the preparation of the final
+technical report.
 
 ---
 
