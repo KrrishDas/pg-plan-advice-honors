@@ -1,0 +1,8 @@
+query,configuration,run1_ms,run2_ms,run3_ms,median_ms,runtime_reduction_pct,speedup
+q18,default,10648.174,7960.348,7925.855,7960.348,0.0,1.0
+q18,subquery_seq_scan,10289.442,10231.403,7626.011,10231.403,-28.53,0.778
+q18,subquery_first_join_order,9153.3,8814.826,6930.62,8814.826,-10.73,0.903
+q18,serial_original_joins,9633.466,8612.747,7193.864,8612.747,-8.2,0.924
+q07,default,8376.299,12611.715,8188.304,8376.299,0.0,1.0
+q07,lineitem_hash_join,989.212,1078.032,982.252,989.212,88.19,8.468
+q07,serial_original_joins,6867.575,7309.63,6237.227,6867.575,18.01,1.22

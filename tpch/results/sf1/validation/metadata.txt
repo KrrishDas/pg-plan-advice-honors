@@ -1,0 +1,22 @@
+Timestamp: 2026-12-04T14:14:56.987441-06:00
+Database: tpch_sf1
+Warm-up runs: 1 per configuration
+Measured runs: 3 per configuration
+Execution order: rotating interleaved rounds
+
+PostgreSQL 20devel on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.1.1.101), 64-bit
+cpu_index_tuple_cost|0.005|
+cpu_operator_cost|0.0025|
+cpu_tuple_cost|0.01|
+effective_cache_size|524288|8kB
+hash_mem_multiplier|2|
+jit|off|
+max_parallel_workers|8|
+max_parallel_workers_per_gather|2|
+parallel_leader_participation|on|
+parallel_setup_cost|1000|
+parallel_tuple_cost|0.1|
+random_page_cost|4|
+seq_page_cost|1|
+shared_buffers|16384|8kB
+work_mem|4096|kB

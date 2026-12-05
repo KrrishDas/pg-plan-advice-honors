@@ -1,0 +1,38 @@
+Limit  (cost=889760.79..889761.04 rows=100 width=71)
+  ->  Sort  (cost=889760.79..891016.98 rows=502476 width=71)
+        Sort Key: orders.o_totalprice DESC, orders.o_orderdate
+        ->  GroupAggregate  (cost=3.39..870556.51 rows=502476 width=71)
+              Group Key: orders.o_orderkey, customer.c_custkey
+              ->  Incremental Sort  (cost=3.39..860506.99 rows=502476 width=44)
+                    Sort Key: orders.o_orderkey, customer.c_custkey
+                    Presorted Key: orders.o_orderkey
+                    Estimated Groups: 502476
+                    ->  Nested Loop  (cost=1.71..837895.57 rows=502476 width=44)
+                          ->  Nested Loop  (cost=1.28..685078.00 rows=125605 width=43)
+                                ->  Nested Loop  (cost=0.86..628781.37 rows=125605 width=24)
+                                      ->  GroupAggregate  (cost=0.43..451879.14 rows=125605 width=4)
+                                            Group Key: lineitem_1.l_orderkey
+                                            Filter: (sum(lineitem_1.l_quantity) > '300'::numeric)
+                                            ->  Index Scan using lineitem_pkey on lineitem lineitem_1  (cost=0.43..416223.58 rows=6000664 width=9)
+                                      ->  Index Scan using orders_pkey on orders  (cost=0.43..1.41 rows=1 width=20)
+                                            Index Cond: (o_orderkey = lineitem_1.l_orderkey)
+                                ->  Index Scan using customer_pkey on customer  (cost=0.42..0.45 rows=1 width=23)
+                                      Index Cond: (c_custkey = orders.o_custkey)
+                          ->  Index Scan using lineitem_pkey on lineitem  (cost=0.43..1.06 rows=16 width=9)
+                                Index Cond: (l_orderkey = orders.o_orderkey)
+Supplied Plan Advice:
+  INDEX_SCAN(orders public.orders_pkey) /* matched */
+  INDEX_SCAN(customer public.customer_pkey) /* matched */
+  INDEX_SCAN(lineitem public.lineitem_pkey) /* matched */
+  INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey) /* matched */
+  JOIN_ORDER(unnamed_subquery orders customer lineitem) /* matched */
+  NESTED_LOOP_PLAIN(orders) /* matched */
+  NESTED_LOOP_PLAIN(customer) /* matched */
+  NESTED_LOOP_PLAIN(lineitem) /* matched */
+Generated Plan Advice:
+  JOIN_ORDER(unnamed_subquery orders customer lineitem)
+  NESTED_LOOP_PLAIN(orders customer lineitem)
+  INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey orders
+   public.orders_pkey customer public.customer_pkey lineitem
+   public.lineitem_pkey)
+  NO_GATHER(customer orders lineitem unnamed_subquery lineitem@unnamed_subquery)

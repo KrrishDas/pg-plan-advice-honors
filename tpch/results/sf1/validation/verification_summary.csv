@@ -1,0 +1,8 @@
+query,configuration,expected_rows,actual_rows,matches_default,status
+q18,default,57,57,True,PASS
+q18,subquery_seq_scan,57,57,True,PASS
+q18,subquery_first_join_order,57,57,True,PASS
+q18,serial_original_joins,57,57,True,PASS
+q07,default,4,4,True,PASS
+q07,lineitem_hash_join,4,4,True,PASS
+q07,serial_original_joins,4,4,True,PASS

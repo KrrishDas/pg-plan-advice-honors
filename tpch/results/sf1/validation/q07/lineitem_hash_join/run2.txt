@@ -1,0 +1,94 @@
+GroupAggregate  (cost=168976.81..169872.89 rows=6118 width=116) (actual time=1070.409..1077.784 rows=4.00 loops=1)
+  Group Key: n1.n_name, n2.n_name, (EXTRACT(year FROM lineitem.l_shipdate))
+  Buffers: shared hit=103552 read=170860
+  ->  Gather Merge  (cost=168976.81..169689.35 rows=6118 width=96) (actual time=1067.855..1071.594 rows=5924.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=103552 read=170860
+        ->  Sort  (cost=167976.78..167983.16 rows=2549 width=96) (actual time=1063.086..1063.184 rows=1974.67 loops=3)
+              Sort Key: n1.n_name, n2.n_name, (EXTRACT(year FROM lineitem.l_shipdate))
+              Sort Method: quicksort  Memory: 220kB
+              Buffers: shared hit=103552 read=170860
+              Worker 0:  Sort Method: quicksort  Memory: 215kB
+              Worker 1:  Sort Method: quicksort  Memory: 220kB
+              ->  Parallel Hash Join  (cost=13963.63..167832.57 rows=2549 width=96) (actual time=304.634..1060.180 rows=1974.67 loops=3)
+                    Hash Cond: (lineitem.l_orderkey = orders.o_orderkey)
+                    Join Filter: (((n1.n_name = 'FRANCE'::bpchar) AND (n2.n_name = 'GERMANY'::bpchar)) OR ((n1.n_name = 'GERMANY'::bpchar) AND (n2.n_name = 'FRANCE'::bpchar)))
+                    Rows Removed by Join Filter: 1933
+                    Buffers: shared hit=103524 read=170860
+                    ->  Hash Join  (cost=754.96..154346.96 rows=61259 width=46) (actual time=14.312..751.396 rows=48567.67 loops=3)
+                          Hash Cond: (lineitem.l_suppkey = supplier.s_suppkey)
+                          Buffers: shared hit=606 read=112856
+                          ->  Parallel Seq Scan on lineitem  (cost=0.00..150104.15 rows=766736 width=24) (actual time=0.098..629.840 rows=609483.33 loops=3)
+                                Filter: ((l_shipdate >= '1995-01-01'::date) AND (l_shipdate <= '1996-12-31'::date))
+                                Rows Removed by Filter: 1390922
+                                Buffers: shared read=112600
+                          ->  Hash  (cost=744.96..744.96 rows=800 width=30) (actual time=14.194..14.196 rows=798.00 loops=3)
+                                Buckets: 1024  Batches: 1  Memory Usage: 57kB
+                                Buffers: shared hit=606 read=256
+                                ->  Nested Loop  (cost=0.43..744.96 rows=800 width=30) (actual time=0.662..13.887 rows=798.00 loops=3)
+                                      Buffers: shared hit=606 read=256
+                                      ->  Index Scan using supplier_pkey on supplier  (cost=0.29..492.78 rows=10000 width=8) (actual time=0.374..7.895 rows=10000.00 loops=3)
+                                            Index Searches: 3
+                                            Buffers: shared hit=529 read=253
+                                      ->  Memoize  (cost=0.15..0.17 rows=1 width=30) (actual time=0.000..0.000 rows=0.08 loops=30000)
+                                            Cache Key: supplier.s_nationkey
+                                            Cache Mode: logical
+                                            Estimates: capacity=25 distinct keys=25 lookups=10000 hit percent=99.75%
+                                            Hits: 9975  Misses: 25  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                                            Buffers: shared hit=77 read=3
+                                            Worker 0:  Hits: 9975  Misses: 25  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                                            Worker 1:  Hits: 9975  Misses: 25  Evictions: 0  Overflows: 0  Memory Usage: 2kB
+                                            ->  Index Scan using nation_pkey on nation n1  (cost=0.14..0.16 rows=1 width=30) (actual time=0.010..0.010 rows=0.08 loops=75)
+                                                  Index Cond: (n_nationkey = supplier.s_nationkey)
+                                                  Filter: ((n_name = 'FRANCE'::bpchar) OR (n_name = 'GERMANY'::bpchar))
+                                                  Rows Removed by Filter: 1
+                                                  Index Searches: 75
+                                                  Buffers: shared hit=77 read=3
+                    ->  Parallel Hash  (cost=12583.67..12583.67 rows=50000 width=30) (actual time=289.865..289.866 rows=40441.33 loops=3)
+                          Buckets: 131072  Batches: 1  Memory Usage: 8672kB
+                          Buffers: shared hit=102918 read=58004
+                          ->  Nested Loop  (cost=1.83..12583.67 rows=50000 width=30) (actual time=0.282..269.841 rows=40441.33 loops=3)
+                                Buffers: shared hit=102918 read=58004
+                                ->  Hash Join  (cost=1.40..4418.27 rows=5000 width=30) (actual time=0.196..20.040 rows=4002.67 loops=3)
+                                      Hash Cond: (customer.c_nationkey = n2.n_nationkey)
+                                      Buffers: shared hit=3 read=3600
+                                      ->  Parallel Seq Scan on customer  (cost=0.00..4225.00 rows=62500 width=8) (actual time=0.126..10.316 rows=50000.00 loops=3)
+                                            Buffers: shared read=3600
+                                      ->  Hash  (cost=1.38..1.38 rows=2 width=30) (actual time=0.052..0.052 rows=2.00 loops=3)
+                                            Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                                            Buffers: shared hit=3
+                                            ->  Seq Scan on nation n2  (cost=0.00..1.38 rows=2 width=30) (actual time=0.038..0.043 rows=2.00 loops=3)
+                                                  Filter: ((n_name = 'GERMANY'::bpchar) OR (n_name = 'FRANCE'::bpchar))
+                                                  Rows Removed by Filter: 23
+                                                  Buffers: shared hit=3
+                                ->  Index Scan using idx_orders_custkey on orders  (cost=0.43..1.46 rows=17 width=8) (actual time=0.010..0.061 rows=10.10 loops=12008)
+                                      Index Cond: (o_custkey = customer.c_custkey)
+                                      Index Searches: 12008
+                                      Buffers: shared hit=102915 read=54404
+Planning:
+  Buffers: shared hit=357 read=48
+Planning Time: 7.984 ms
+Supplied Plan Advice:
+  SEQ_SCAN(lineitem) /* matched */
+  SEQ_SCAN(customer) /* matched */
+  SEQ_SCAN(n2) /* matched */
+  INDEX_SCAN(orders public.idx_orders_custkey) /* matched */
+  INDEX_SCAN(supplier public.supplier_pkey) /* matched */
+  INDEX_SCAN(n1 public.nation_pkey) /* matched */
+  JOIN_ORDER(lineitem (supplier n1) (customer n2 orders)) /* matched */
+  HASH_JOIN((supplier n1)) /* matched */
+  HASH_JOIN(n2) /* matched */
+  HASH_JOIN((customer n2 orders)) /* matched */
+  NESTED_LOOP_PLAIN(orders) /* matched */
+  NESTED_LOOP_MEMOIZE(n1) /* matched */
+Generated Plan Advice:
+  JOIN_ORDER(lineitem (supplier n1) (customer n2 orders))
+  NESTED_LOOP_PLAIN(orders)
+  NESTED_LOOP_MEMOIZE(n1)
+  HASH_JOIN((supplier n1) n2 (orders customer n2))
+  SEQ_SCAN(lineitem customer n2)
+  INDEX_SCAN(supplier public.supplier_pkey n1 public.nation_pkey orders
+   public.idx_orders_custkey)
+  GATHER_MERGE((supplier lineitem orders customer n1 n2))
+Execution Time: 1078.032 ms

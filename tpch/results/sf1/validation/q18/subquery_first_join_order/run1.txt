@@ -1,0 +1,61 @@
+Limit  (cost=889760.79..889761.04 rows=100 width=71) (actual time=9153.086..9153.098 rows=57.00 loops=1)
+  Buffers: shared hit=679 read=129209
+  ->  Sort  (cost=889760.79..891016.98 rows=502476 width=71) (actual time=9153.082..9153.088 rows=57.00 loops=1)
+        Sort Key: orders.o_totalprice DESC, orders.o_orderdate
+        Sort Method: quicksort  Memory: 29kB
+        Buffers: shared hit=679 read=129209
+        ->  GroupAggregate  (cost=3.39..870556.51 rows=502476 width=71) (actual time=1074.521..9152.884 rows=57.00 loops=1)
+              Group Key: orders.o_orderkey, customer.c_custkey
+              Buffers: shared hit=673 read=129209
+              ->  Incremental Sort  (cost=3.39..860506.99 rows=502476 width=44) (actual time=1074.507..9152.525 rows=399.00 loops=1)
+                    Sort Key: orders.o_orderkey, customer.c_custkey
+                    Presorted Key: orders.o_orderkey
+                    Estimated Groups: 502476
+                    Full-sort Groups: 12  Sort Method: quicksort  Average Memory: 27kB  Peak Memory: 27kB
+                    Buffers: shared hit=673 read=129209
+                    ->  Nested Loop  (cost=1.71..837895.57 rows=502476 width=44) (actual time=12.684..9151.760 rows=399.00 loops=1)
+                          Buffers: shared hit=670 read=129209
+                          ->  Nested Loop  (cost=1.28..685078.00 rows=125605 width=43) (actual time=12.668..9150.217 rows=57.00 loops=1)
+                                Buffers: shared hit=468 read=129177
+                                ->  Nested Loop  (cost=0.86..628781.37 rows=125605 width=24) (actual time=12.492..9136.547 rows=57.00 loops=1)
+                                      Buffers: shared hit=345 read=129072
+                                      ->  GroupAggregate  (cost=0.43..451879.14 rows=125605 width=4) (actual time=11.863..9109.023 rows=57.00 loops=1)
+                                            Group Key: lineitem_1.l_orderkey
+                                            Filter: (sum(lineitem_1.l_quantity) > '300'::numeric)
+                                            Rows Removed by Filter: 1499943
+                                            Buffers: shared hit=247 read=128942
+                                            ->  Index Scan using lineitem_pkey on lineitem lineitem_1  (cost=0.43..416223.58 rows=6000664 width=9) (actual time=0.811..4758.705 rows=6001215.00 loops=1)
+                                                  Index Searches: 1
+                                                  Buffers: shared hit=247 read=128942
+                                      ->  Index Scan using orders_pkey on orders  (cost=0.43..1.41 rows=1 width=20) (actual time=0.478..0.478 rows=1.00 loops=57)
+                                            Index Cond: (o_orderkey = lineitem_1.l_orderkey)
+                                            Index Searches: 57
+                                            Buffers: shared hit=98 read=130
+                                ->  Index Scan using customer_pkey on customer  (cost=0.42..0.45 rows=1 width=23) (actual time=0.237..0.237 rows=1.00 loops=57)
+                                      Index Cond: (c_custkey = orders.o_custkey)
+                                      Index Searches: 57
+                                      Buffers: shared hit=123 read=105
+                          ->  Index Scan using lineitem_pkey on lineitem  (cost=0.43..1.06 rows=16 width=9) (actual time=0.019..0.023 rows=7.00 loops=57)
+                                Index Cond: (l_orderkey = orders.o_orderkey)
+                                Index Searches: 57
+                                Buffers: shared hit=202 read=32
+Planning:
+  Buffers: shared hit=286
+Planning Time: 3.043 ms
+Supplied Plan Advice:
+  INDEX_SCAN(orders public.orders_pkey) /* matched */
+  INDEX_SCAN(customer public.customer_pkey) /* matched */
+  INDEX_SCAN(lineitem public.lineitem_pkey) /* matched */
+  INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey) /* matched */
+  JOIN_ORDER(unnamed_subquery orders customer lineitem) /* matched */
+  NESTED_LOOP_PLAIN(orders) /* matched */
+  NESTED_LOOP_PLAIN(customer) /* matched */
+  NESTED_LOOP_PLAIN(lineitem) /* matched */
+Generated Plan Advice:
+  JOIN_ORDER(unnamed_subquery orders customer lineitem)
+  NESTED_LOOP_PLAIN(orders customer lineitem)
+  INDEX_SCAN(lineitem@unnamed_subquery public.lineitem_pkey orders
+   public.orders_pkey customer public.customer_pkey lineitem
+   public.lineitem_pkey)
+  NO_GATHER(customer orders lineitem unnamed_subquery lineitem@unnamed_subquery)
+Execution Time: 9153.300 ms
