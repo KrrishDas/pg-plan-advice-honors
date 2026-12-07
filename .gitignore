@@ -35,3 +35,22 @@ tpch/results/**/q*/warmup*.txt
 # Raw experiment execution outputs
 tpch/results/**/warmup*.txt
 tpch/results/**/run[0-9]*.txt
+
+# LaTeX report build artifacts
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.lof
+report/*.lot
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+report/*.bbl
+report/*.blg
+report/*.bcf
+report/*.run.xml
+
+# Python figure generation environment
+report/.venv/
+report/__pycache__/

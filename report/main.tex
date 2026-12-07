@@ -1,0 +1,104 @@
+
+\documentclass[11pt,letterpaper]{article}
+
+% Page layout
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+
+% Mathematics
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+% Figures and tables
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+
+% Code listings
+\usepackage{xcolor}
+\usepackage{listings}
+
+% Diagrams
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric}
+
+% Citations and hyperlinks
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+% Figure directory
+\graphicspath{{figures/}}
+
+% Code listing configuration
+\lstset{
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue!70!black},
+    commentstyle=\color{gray},
+    stringstyle=\color{green!40!black},
+    backgroundcolor=\color{gray!5},
+    frame=single,
+    rulecolor=\color{gray!30},
+    breaklines=true,
+    columns=fullflexible,
+    showstringspaces=false,
+    tabsize=4
+}
+
+% Report information
+\title{
+    Investigating PostgreSQL Query Planner Decisions
+    Using \texttt{pg\_plan\_advice}
+}
+
+\author{
+    Krrish Das \\[4pt]
+    Department of Computer Sciences \\
+    University of Wisconsin--Madison \\[8pt]
+    \small CS 564 Honors Project -- Fall 2026 \\
+    \small Supervisor: Professor Paris Koutris
+}
+
+\date{December 6, 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+% To be written after completing the report.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:introduction}
+
+\section{Background}
+\label{sec:background}
+
+\section{Experimental Methodology}
+\label{sec:methodology}
+
+\section{Case Study I: TPC-H Query 07}
+\label{sec:q07}
+
+\section{Case Study II: TPC-H Query 18}
+\label{sec:q18}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+% Enable once references have been added.
+% \bibliographystyle{plainnat}
+% \bibliography{references}
+
+\end{document}
