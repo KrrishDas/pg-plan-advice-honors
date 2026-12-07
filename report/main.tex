@@ -57,7 +57,6 @@
 
 \author{
     Krrish Das \\[4pt]
-    Department of Computer Sciences \\
     University of Wisconsin--Madison \\[8pt]
     \small CS 564 Honors Project -- Fall 2026 \\
     \small Supervisor: Professor Paris Koutris
@@ -70,35 +69,1383 @@
 \maketitle
 
 \begin{abstract}
-% To be written after completing the report.
+
+PostgreSQL uses a cost-based optimizer to select query
+execution plans, but estimated costs do not always
+reflect actual execution performance. This project
+investigates how \texttt{pg\_plan\_advice} can be used
+to identify and analyze alternative execution strategies.
+
+I evaluated all 22 TPC-H queries at Scale Factor~1 and
+selected two queries, Q07 and Q18, for detailed
+investigation. Five alternative execution configurations
+were evaluated through repeated measurements, followed
+by a separate performance validation and result-equivalence
+verification phase.
+
+For Q07, an alternative plan achieved a reproducible
+$8.47\times$ speedup despite receiving an estimated
+cost approximately 139\% higher than the default plan.
+For Q18, PostgreSQL overestimated the number of qualifying
+subquery groups by approximately 2,204 times, although
+the initial performance improvements did not reproduce
+during validation.
+
+An investigation of the PostgreSQL source code connected
+these observations to scan costing, join costing, parallel
+execution, and cardinality estimation.
+
+The results demonstrate the usefulness of
+\texttt{pg\_plan\_advice} as an experimental tool for
+studying query optimization and highlight the importance
+of validating performance improvements under comparable
+execution conditions.
+
 \end{abstract}
+
+
+% 1. INTRODUCTION
 
 \section{Introduction}
 \label{sec:introduction}
 
+A SQL query can often be executed in several different ways.
+Although these execution strategies produce equivalent results,
+their performance can vary significantly. PostgreSQL uses a
+cost-based optimizer to compare alternative execution paths
+using database statistics, cardinality estimates, available
+indexes, join algorithms, and CPU and I/O cost parameters
+\citep{pg_optimizer,pg_cost_config}.
+
+However, a plan with a lower estimated cost is not always
+faster in practice. Database statistics are approximations,
+and the cost model makes simplifying assumptions about
+hardware, caching, memory, and parallel execution.
+
+PostgreSQL's \texttt{pg\_plan\_advice} module allows users
+to inspect and influence planner decisions without changing
+the meaning of the original SQL query
+\citep{pg_plan_advice}. This provides a way to investigate
+alternative execution strategies within the same database
+environment.
+
+The main research question of this project is:
+
+\begin{quote}
+\itshape
+How can \texttt{pg\_plan\_advice} be used to identify and
+analyze cases where PostgreSQL selects a slower execution
+plan than an available alternative, and what characteristics
+of PostgreSQL's statistics, cardinality estimates, or cost
+model contribute to those choices?
+\end{quote}
+
+To answer this question, I evaluated all 22 TPC-H queries
+at Scale Factor~1 and selected Q07 and Q18 for detailed
+investigation. The main contributions of this project are:
+
+\begin{enumerate}
+    \item An experimental workflow for generating, modifying,
+    testing, and validating PostgreSQL plan advice.
+
+    \item Two contrasting case studies: a reproducible
+    $8.47\times$ speedup for Q07 with equivalent query
+    results, and a substantial cardinality estimation error
+    in Q18, whose initial performance improvements did
+    not reproduce during validation.
+
+    \item A PostgreSQL source-code investigation connecting
+    the experimental observations to optimizer internals,
+    including numerical reconstructions of three plan-cost
+    components.
+\end{enumerate}
+
+The goal is to understand the relationship between planner
+decisions, estimated costs, and actual execution performance,
+rather than establish a specific optimizer defect.
+
+
+% 2. BACKGROUND
+
 \section{Background}
 \label{sec:background}
+
+\subsection{Cost-Based Query Optimization}
+
+PostgreSQL's optimizer considers alternative execution paths
+for accessing tables, joining relations, sorting, and aggregation.
+Each path has a startup cost, representing the estimated work
+before producing the first tuple, and a total cost, representing
+the estimated work required to complete execution.
+
+These estimates use configurable parameters for page accesses,
+tuple processing, operator evaluation, and parallel execution.
+They are expressed in relative cost units rather than
+milliseconds \citep{pg_optimizer,pg_cost_config}.
+
+The quality of the selected plan depends on both the accuracy
+of these estimates and the alternative paths considered by
+the optimizer.
+
+
+\subsection{Statistics and Cardinality Estimation}
+
+PostgreSQL maintains relation-level statistics in
+\texttt{pg\_class}, including estimated tuple counts
+(\texttt{reltuples}) and page counts (\texttt{relpages}).
+Column-level statistics, available through \texttt{pg\_stats},
+include distinct-value estimates, histograms, frequently
+occurring values, and physical correlation
+\citep{pg_statistics}.
+
+For a restriction predicate $p$ on a relation $R$, a
+simplified cardinality estimate is
+
+\begin{equation}
+    \widehat{N}_{\mathrm{out}}
+    =
+    \widehat{N}_{R} \cdot \widehat{s}(p),
+    \label{eq:selectivity}
+\end{equation}
+
+where $\widehat{N}_{R}$ is the estimated input cardinality
+and $\widehat{s}(p)$ is the estimated selectivity.
+
+Errors in cardinality estimates can affect later decisions
+involving join ordering, access paths, and aggregation.
+
+
+\subsection{Physical Execution Strategies}
+
+The performance of sequential scans, index scans, Nested
+Loops, Hash Joins, and Merge Joins depends on cardinality,
+access locality, memory requirements, and the costs of their
+input paths.
+
+Parallel execution introduces another consideration:
+not every operation within a parallel plan distributes its
+work. An ordinary Hash Join may independently construct
+a hash table in each participating process, while a Parallel
+Hash Join allows processes to build a shared hash table
+\citep{pg_parallel}.
+
+The distinction between distributing and repeating work
+is important in both case studies.
+
+
+\subsection{Plan Advice in PostgreSQL}
+
+The \texttt{pg\_plan\_advice} module exposes selected
+planner decisions and allows users to constrain the
+optimizer's choices \citep{pg_plan_advice}.
+
+The \texttt{PLAN\_ADVICE} option of \texttt{EXPLAIN}
+generates advice describing the selected plan. For example:
+
+\begin{lstlisting}
+JOIN_ORDER(f d)
+HASH_JOIN(d)
+SEQ_SCAN(f d)
+NO_GATHER(f d)
+\end{lstlisting}
+
+This describes a two-relation Hash Join using sequential
+scans without a Gather operation.
+
+The advice can be modified and supplied back through
+\texttt{pg\_plan\_advice.advice}, allowing changes to join
+ordering, join methods, access paths, and parallel execution.
+
+The module also reports whether supplied constraints
+matched successfully. Both this feedback and the resulting
+execution plan must be checked before evaluating an
+alternative strategy.
+
+
+\subsection{Execution Plan Analysis}
+
+PostgreSQL's \texttt{EXPLAIN} command displays execution
+plans and estimated costs. Adding \texttt{ANALYZE} executes
+the query and collects actual timing and row counts, while
+\texttt{BUFFERS} reports database block-access activity
+\citep{pg_explain}.
+
+These measurements allow the optimizer's estimates to be
+compared with actual execution behavior.
+
+
+% 3. EXPERIMENTAL METHODOLOGY
 
 \section{Experimental Methodology}
 \label{sec:methodology}
 
+\subsection{Experimental Environment}
+
+I compiled PostgreSQL 20devel from source on an Apple
+Silicon macOS machine. All experiments used the same
+PostgreSQL source revision:
+
+\begin{center}
+    \small
+    \texttt{590b8e89a53a4637b07cf5f4ccb290d4c29ec3b7}
+\end{center}
+
+Table~\ref{tab:configuration} summarizes the main
+configuration parameters relevant to the case studies.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Selected PostgreSQL configuration parameters
+    recorded during validation.}
+    \label{tab:configuration}
+
+    \begin{tabular}{lr}
+        \toprule
+        \textbf{Parameter} & \textbf{Value} \\
+        \midrule
+        \texttt{shared\_buffers} & 128 MiB \\
+        \texttt{effective\_cache\_size} & 4 GiB \\
+        \texttt{work\_mem} & 4 MiB \\
+        \texttt{hash\_mem\_multiplier} & 2 \\
+        \texttt{seq\_page\_cost} & 1.0 \\
+        \texttt{random\_page\_cost} & 4.0 \\
+        \texttt{cpu\_tuple\_cost} & 0.01 \\
+        \texttt{cpu\_operator\_cost} & 0.0025 \\
+        \texttt{max\_parallel\_workers\_per\_gather} & 2 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Before using TPC-H, I tested \texttt{pg\_plan\_advice}
+on a small two-table join by replacing the default Hash
+Join with a Nested Loop. Both plans executed successfully,
+with runtimes of approximately 11.2 ms and 167.2 ms,
+respectively, confirming that the intended planner
+decision could be modified and evaluated.
+
+
+\subsection{Benchmark Workload}
+
+The experiments used TPC-H Scale Factor~1, containing
+eight relations, approximately 8.66 million rows, and
+22 analytical queries \citep{tpch_specification}.
+
+Data and queries were generated using the \texttt{dbgen}
+and \texttt{qgen} utilities from \texttt{gregrahn/tpch-kit}
+\citep{tpch_kit}. Fixed query parameter substitutions
+were used throughout the experiments, with minor SQL
+compatibility adjustments for PostgreSQL.
+
+After loading the data, I created B-tree indexes on primary
+keys and selected join-key columns and collected planner
+statistics using \texttt{ANALYZE}. No query-specific indexes
+were introduced.
+
+The schema, indexes, data, and statistics were not deliberately
+modified during the experiments. TPC-H was used as an
+experimental workload rather than an official audited
+benchmark.
+
+
+\subsection{Baseline Evaluation and Candidate Selection}
+
+I developed \texttt{run\_baseline.py} to collect runtime
+measurements, execution plans, and generated advice for
+all 22 queries. Following an initial compatibility check,
+each baseline configuration received one warm-up execution
+and three measured executions. The median execution time
+was used for comparison.
+
+A second script, \texttt{screen\_candidates.py}, summarized
+the planner decisions exposed by each query's generated
+advice. Candidate selection considered runtime, join
+complexity, access paths, parallel execution, and subquery
+behavior rather than runtime alone.
+
+Q07 and Q18 were selected because they exposed several
+interacting planner decisions suitable for investigation.
+Their historical baseline median runtimes were 8,931.804 ms
+and 10,302.192 ms, respectively.
+
+
+\subsection{Alternative-Plan Experiments}
+
+For each query, I inspected the default execution plan
+and modified selected advice directives while retaining
+other constraints where possible.
+
+The \texttt{run\_plan\_experiment.py} script checked the
+original and modified plans before execution, verified
+advice matching, and collected one warm-up and three
+measured executions using:
+
+\begin{lstlisting}[language=SQL]
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS, PLAN_ADVICE)
+\end{lstlisting}
+
+The comparison focused on execution time, estimated cost,
+estimated and actual cardinalities, buffer accesses,
+temporary-file activity, and parallel execution.
+
+Given a default median runtime $T_d$ and alternative
+median runtime $T_a$, speedup and percentage runtime
+reduction were calculated as
+
+\begin{align}
+    S &= \frac{T_d}{T_a},
+    \label{eq:speedup} \\
+    R &= \left(1-\frac{T_a}{T_d}\right)\times100\%.
+    \label{eq:runtime_reduction}
+\end{align}
+
+Five alternative configurations were evaluated: two
+for Q07 and three for Q18.
+
+
+\subsection{Performance Validation and Result Verification}
+
+The initial experiments compared alternatives against
+previously collected baseline measurements. To reduce
+the influence of differences between measurement sessions,
+I conducted a separate validation experiment using
+\texttt{validate\_experiments.py}.
+
+All seven configurations, including the two default
+plans, received one warm-up and three measured executions.
+Measurements were interleaved within each query using
+a rotating execution order. This reduces measurement-order
+bias but does not eliminate differences in cache conditions
+or system load. For Q18, three rounds across four
+configurations provided only a partial rotation.
+
+Result equivalence was checked separately by executing
+the original SQL queries without \texttt{EXPLAIN}.
+Before each result-producing query, the execution plan
+and advice feedback were checked in the same session.
+The complete CSV outputs were compared against their
+corresponding default results, preserving duplicate rows
+while ignoring output ordering.
+
+All five alternatives returned equivalent results.
+This establishes equivalence to default execution,
+rather than independent correctness against official
+TPC-H reference answers.
+
+The fresh validation measurements serve as the primary
+performance evidence in the following case studies.
+
+
+\paragraph{Supporting Materials.}
+The complete experimental materials are available in the
+accompanying GitHub repository:
+
+\begin{center}
+    \url{https://github.com/KrrishDas/pg-plan-advice-honors}
+\end{center}
+
+The repository contains the \texttt{experiment\_log.md}
+file, which provides a detailed record of the experimental
+procedures, hypotheses, intermediate observations, and
+source-code investigation. It also contains the benchmark
+scripts, SQL queries, plan advice files, execution plans,
+performance measurements, and result-verification outputs.
+
+These materials provide additional technical detail and
+support the reproducibility of the experiments presented
+in this report.
+
+
+% 4. CASE STUDY I: Q07
+
 \section{Case Study I: TPC-H Query 07}
 \label{sec:q07}
+
+Q07 calculates trade revenue between France and Germany
+during 1995 and 1996 using six relation instances.
+This query was selected to investigate the effects of
+access-path selection, join methods, and parallel execution
+on query performance.
+
+Unlike Q18, the cardinality estimates at Q07's main
+execution bottleneck are relatively accurate, making it
+a useful case for investigating cost-model behavior.
+
+
+\subsection{Default Execution Plan and Bottleneck}
+
+The default plan consists of two main branches.
+The customer branch joins \texttt{customer},
+\texttt{nation}, and \texttt{orders}, while the supplier
+branch joins \texttt{supplier}, \texttt{nation}, and
+\texttt{lineitem}. These branches are combined using a
+Hash Join, followed by sorting, Gather Merge, and
+final aggregation.
+
+The main bottleneck occurs in the supplier branch.
+Each of the three participating processes independently
+identifies 798 qualifying suppliers and performs indexed
+lookups on \texttt{lineitem} using
+\texttt{idx\_lineitem\_suppkey}.
+
+This results in 2,394 index searches and approximately
+1.44 million shared-buffer accesses at this operation,
+accounting for 89.9\% of the query's total shared-buffer
+accesses in the representative execution.
+
+Despite this expensive operation, the planner's
+cardinality estimates are relatively accurate.
+It estimates 800 qualifying suppliers compared with
+798 actual suppliers, and 184 output rows per lineitem
+index lookup compared with an actual average of 182.59.
+
+The historical baseline median runtime was 8,931.804 ms,
+with an estimated total cost of 71,032.60.
+
+
+\subsection{Alternative Execution Strategies}
+
+Two alternative configurations were evaluated using
+\texttt{pg\_plan\_advice}.
+
+\paragraph{Experiment 1: Lineitem-Driven Hash Join.}
+
+The first experiment replaces the repeated supplier-driven
+index scans with a Parallel Seq Scan on \texttt{lineitem},
+followed by a Hash Join with qualifying suppliers.
+The resulting branch is combined with the customer-orders
+branch using a Parallel Hash Join.
+
+Figure~\ref{fig:q07_plans} illustrates the main differences
+between the original and modified execution strategies.
+
+\begin{figure}[htbp]
+    \centering
+
+    \begin{tikzpicture}[
+        op/.style={
+            draw=black!60,
+            rounded corners=2pt,
+            text width=2.8cm,
+            minimum height=0.85cm,
+            align=center,
+            font=\footnotesize,
+            fill=gray!5
+        },
+        arrow/.style={
+            -{Stealth[length=1.8mm]},
+            draw=black!65,
+            thick
+        }
+    ]
+
+    % Default plan
+    \node[font=\small\bfseries] at (0,0.8)
+        {Default Plan};
+
+    \node[op] (djoin) at (0,0)
+        {Hash Join};
+
+    \node[op] (dcustomer) at (-1.7,-1.4)
+        {Customer--Orders\\Branch};
+
+    \node[op] (dsupplier) at (1.7,-1.4)
+        {Supplier--Nation\\Nested Loop};
+
+    \node[op,fill=orange!10] (dscan) at (1.7,-2.8)
+        {Repeated Lineitem\\Index Scans};
+
+    \draw[arrow] (dcustomer.north) -- (djoin.south west);
+    \draw[arrow] (dsupplier.north) -- (djoin.south east);
+    \draw[arrow] (dscan) -- (dsupplier);
+
+    % Alternative plan
+    \node[font=\small\bfseries] at (7.2,0.8)
+        {Alternative Plan};
+
+    \node[op] (ajoin) at (7.2,0)
+        {Parallel Hash Join};
+
+    \node[op] (asupplier) at (5.5,-1.4)
+        {Hash Join with\\Qualifying Suppliers};
+
+    \node[op] (acustomer) at (8.9,-1.4)
+        {Shared Customer--\\Orders Hash Table};
+
+    \node[op,fill=blue!10] (ascan) at (5.5,-2.8)
+        {Parallel Lineitem\\Sequential Scan};
+
+    \draw[arrow] (asupplier.north) -- (ajoin.south west);
+    \draw[arrow] (acustomer.north) -- (ajoin.south east);
+    \draw[arrow] (ascan) -- (asupplier);
+
+    % Separator
+    \draw[dashed,gray!60] (3.6,1.0) -- (3.6,-3.4);
+
+    \end{tikzpicture}
+
+    \caption{Simplified comparison of the main Q07 execution
+    strategies. Secondary join inputs, hash construction
+    nodes, sorting, and final aggregation are omitted
+    for clarity.}
+    \label{fig:q07_plans}
+\end{figure}
+
+The modified plan eliminates the supplier-driven index
+searches and distributes the lineitem scan across the
+participating processes. Although approximately six
+million lineitem tuples are examined, the plan performs
+substantially fewer shared-buffer accesses.
+
+The original main hash table requires two batches,
+while the modified plan constructs a shared hash table
+using a single batch. No temporary block activity is
+reported in the modified plan.
+
+The initial median runtime decreased to 996.315 ms,
+corresponding to an $8.96\times$ speedup relative to
+the historical baseline.
+
+\paragraph{Experiment 2: Serial Original Joins.}
+
+The first experiment changes several related planner
+decisions simultaneously. To investigate whether repeated
+parallel computation alone explains the improvement,
+a second experiment retains the original join order,
+join methods, and access paths while disabling
+parallel execution using \texttt{NO\_GATHER}.
+
+The number of lineitem index searches decreases from
+2,394 to 798. However, the expensive indexed access
+pattern remains.
+
+The initial median runtime decreases to 7,794.789 ms,
+which is only a 12.73\% improvement over the historical
+baseline. This suggests that removing repeated parallel
+work alone does not explain the much larger improvement
+observed in Experiment 1.
+
+
+\subsection{Experimental Results and Validation}
+
+Table~\ref{tab:q07_behavior} compares the execution behavior
+of the three configurations using representative plans
+from the exploratory experiments.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Q07 execution behavior across representative
+    exploratory plans.}
+    \label{tab:q07_behavior}
+
+    \begin{tabular}{lrrr}
+        \toprule
+        \textbf{Metric} &
+        \textbf{Default} &
+        \textbf{Hash Join} &
+        \textbf{Serial} \\
+        \midrule
+        Workers launched
+            & 2 & 2 & 0 \\
+        Lineitem index searches
+            & 2,394 & 0 & 798 \\
+        Shared buffer accesses
+            & 1,602,008 & 274,412 & 641,250 \\
+        Temporary blocks read
+            & 2,220 & 0 & 987 \\
+        Temporary blocks written
+            & 2,220 & 0 & 987 \\
+        Rows before final aggregation
+            & 5,924 & 5,924 & 5,924 \\
+        Final result rows
+            & 4 & 4 & 4 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The lineitem-driven alternative reduces total shared-buffer
+accesses by approximately 82.9\%. These accesses measure
+database block activity rather than unique physical disk
+reads.
+
+The performance improvement was reproduced during the
+fresh validation experiment. The alternative achieved a
+median runtime of 989.212 ms, compared with 8,376.299 ms
+for the default plan. This corresponds to an 88.19\%
+runtime reduction and an $8.47\times$ speedup.
+
+The serial configuration achieved a median runtime of
+6,867.575 ms, an 18.01\% reduction relative to the fresh
+default median.
+
+\begin{figure}[htbp]
+    \centering
+
+    \begin{subfigure}[t]{0.49\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]
+            {q07_runtime.pdf}
+        \caption{Exploratory and validation runtimes.}
+        \label{fig:q07_runtime}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[t]{0.49\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]
+            {q07_cost_runtime.pdf}
+        \caption{Estimated cost and validation runtime.}
+        \label{fig:q07_cost}
+    \end{subfigure}
+
+    \caption{Q07 performance comparison. Each runtime
+    represents the median of three measured executions.}
+    \label{fig:q07_performance}
+\end{figure}
+
+As shown in Figure~\ref{fig:q07_runtime}, the lineitem-driven
+alternative consistently completes in approximately one
+second across both measurement phases.
+
+However, its estimated total cost is 169,872.89,
+approximately 139\% higher than the default plan's cost.
+The serial configuration also receives a higher estimated
+cost of 83,517.73.
+
+Figure~\ref{fig:q07_cost} therefore shows a clear
+disagreement between the estimated cost ordering and
+the measured runtime ordering of these configurations.
+
+Both alternatives successfully matched their supplied
+advice constraints and returned complete query results
+equivalent to default execution.
+
+
+\subsection{PostgreSQL Cost-Model Analysis}
+
+To investigate the difference between estimated costs
+and observed performance, I examined the PostgreSQL
+optimizer source code at the revision identified in
+Section~\ref{sec:methodology}.
+
+The relevant scan and join costing functions are located
+in \texttt{costsize.c} \citep{pg_source_costsize}.
+
+\paragraph{Sequential Scan Costing.}
+
+The \texttt{cost\_seqscan()} function calculates sequential
+scan costs using separate I/O and CPU components.
+For parallel scans, PostgreSQL divides the CPU cost by
+a parallel divisor while leaving the estimated I/O
+cost unchanged.
+
+The implementation assumes that operating-system
+prefetching limits the additional reduction in I/O costs
+achievable through parallel execution.
+
+With two planned workers and leader participation
+enabled, the parallel divisor is
+
+\begin{equation}
+    D = 2 + (1 - 0.3 \times 2) = 2.4.
+\end{equation}
+
+The alternative Q07 plan reports an estimated
+Parallel Seq Scan cost of 150,104.15.
+
+The \texttt{lineitem} relation has 112,600 estimated
+pages and 6,000,664 estimated tuples. Using the
+configuration parameters from
+Table~\ref{tab:configuration} and the two shipping-date
+comparison operations, the scan cost can be reconstructed:
+
+\begin{align}
+    C_{\mathrm{IO}}
+        &= 112600 \times 1.0 \notag \\
+        &= 112600.00, \\[4pt]
+    C_{\mathrm{CPU}}
+        &= \frac{6000664(0.01 + 2 \times 0.0025)}
+                 {2.4} \notag \\
+        &= 37504.15, \\[4pt]
+    C_{\mathrm{scan}}
+        &= C_{\mathrm{IO}} + C_{\mathrm{CPU}} \notag \\
+        &= 150104.15.
+\end{align}
+
+This exactly matches the reported scan cost at the
+precision displayed by \texttt{EXPLAIN}.
+Approximately 75\% of the estimated scan cost comes
+from the I/O component.
+
+This calculation explains why the sequential scan
+receives a large estimated cost, but does not establish
+that the underlying I/O cost assumption is incorrect.
+
+\paragraph{Index Scan and Nested Loop Costing.}
+
+PostgreSQL's \texttt{cost\_index()} function accounts
+for repeated index scans using estimated page fetches.
+The \texttt{index\_pages\_fetched()} function applies
+a Mackert--Lohman model to estimate potential cache reuse.
+
+The index cost also accounts for physical correlation
+between index ordering and heap storage:
+
+\begin{equation}
+    C_{\mathrm{IO}} =
+    C_{\max} + r^2(C_{\min}-C_{\max}),
+\end{equation}
+
+where $r$ is the estimated index correlation and
+$C_{\min}$ and $C_{\max}$ represent the correlated
+and uncorrelated I/O cost estimates.
+
+The observed correlation of \texttt{l\_suppkey} is
+approximately $-0.001395$, indicating that supplier-key
+ordering has almost no physical correlation with
+lineitem heap ordering.
+
+The \texttt{initial\_cost\_nestloop()} function also
+accounts for repeated execution of its inner path:
+
+\begin{lstlisting}[language=C]
+run_cost += inner_run_cost;
+
+if (outer_path_rows > 1)
+    run_cost += (outer_path_rows - 1)
+                * inner_rescan_run_cost;
+\end{lstlisting}
+
+Using the displayed supplier-nation branch cost of
+744.96 and individual lineitem index scan cost of
+60.99, the supplier branch cost can be approximated as
+
+\begin{equation}
+    744.96 + 800 \times 60.99 = 49536.96.
+\end{equation}
+
+This is close to the reported cost of 51,008.94.
+The remaining difference requires additional rescan
+and join-processing costs to be accounted for.
+
+These functions show that PostgreSQL already models
+repeated index accesses, potential cache reuse, physical
+correlation, and repeated inner execution. The observed
+performance discrepancy cannot therefore be explained
+simply by the absence of these costing mechanisms.
+
+\paragraph{Hash Join and Parallel Hash Costing.}
+
+The \texttt{initial\_cost\_hashjoin()} function includes
+the cost of producing the inner relation, evaluating
+hash expressions, and inserting tuples into the hash
+table as part of the join's startup cost.
+
+For the supplier Hash Join in the alternative plan,
+the startup cost can be reconstructed as
+
+\begin{align}
+    C_{\mathrm{startup}}
+        &= 0 + 744.96 + 800(0.0025 + 0.01) \notag \\
+        &= 754.96.
+\end{align}
+
+For the higher-level Parallel Hash Join, the same
+calculation gives
+
+\begin{align}
+    C_{\mathrm{startup}}
+        &= 754.96 + 12583.67
+           + 50000(0.0025 + 0.01) \notag \\
+        &= 13963.63.
+\end{align}
+
+Both calculations exactly reproduce the reported
+startup costs at the displayed precision.
+
+The implementation also accounts for shared parallel
+hash-table sizing and estimated temporary I/O when
+multiple hash batches are required.
+
+In the observed plans, the original Hash Join uses two
+batches, while the alternative Parallel Hash Join uses
+one. Eliminating temporary-file activity is another
+possible contributor to the alternative's performance.
+
+Overall, Q07 demonstrates that a substantial discrepancy
+between estimated cost and actual runtime can occur
+even when cardinality estimates at the main bottleneck
+are relatively accurate.
+
+The results suggest that access locality, repeated index
+scans, parallel work distribution, and hash-table behavior
+contribute to the observed difference. However, their
+individual effects have not been isolated, and the
+source-code analysis does not establish a specific
+error in PostgreSQL's cost model.
+
+
+
+% 5. CASE STUDY II: Q18
+
 
 \section{Case Study II: TPC-H Query 18}
 \label{sec:q18}
 
+Q18 identifies large customer orders whose total quantity
+exceeds 300 units. Unlike Q07, this query exhibits a
+substantial cardinality estimation error within an
+aggregate subquery.
+
+The investigation focuses on how this error relates to
+join selection, aggregation strategies, and parallel
+execution, as well as whether alternative plans provide
+consistent performance improvements.
+
+
+\subsection{Default Execution Plan and Bottleneck}
+
+The main operation of interest is the following subquery:
+
+\begin{lstlisting}[language=SQL]
+SELECT l_orderkey
+FROM lineitem
+GROUP BY l_orderkey
+HAVING SUM(l_quantity) > 300;
+\end{lstlisting}
+
+The default plan uses an Index Scan on
+\texttt{lineitem\_pkey}, followed by a GroupAggregate.
+The primary-key index provides ordered input on
+\texttt{l\_orderkey}, allowing the aggregation to proceed
+without an additional sorting operation.
+
+The subquery result is then joined with \texttt{orders},
+\texttt{customer}, and the outer \texttt{lineitem}
+relation using a combination of Hash Join, Merge Join,
+and Nested Loop.
+
+Although the overall plan uses parallel execution,
+the subquery is independently executed by both workers
+and the participating leader. Each process scans and
+aggregates the entire lineitem relation.
+
+Consequently, the subquery performs approximately
+18 million row visits despite the relation containing
+only 6,001,215 rows.
+
+A second observation is the substantial difference
+between estimated and actual subquery cardinality.
+PostgreSQL estimates that 125,605 groups satisfy the
+aggregate predicate, while only 57 groups qualify.
+
+The historical baseline median runtime was 10,302.192 ms,
+with an estimated total cost of 673,454.54.
+
+
+\subsection{Alternative Execution Strategies}
+
+Three alternative configurations were evaluated to
+investigate the effects of access-path selection,
+join strategy, and repeated parallel computation.
+
+\paragraph{Experiment 1: Sequential Subquery Scan.}
+
+The first experiment replaces the subquery's ordered
+index scan with a sequential scan while retaining the
+original join order and join methods.
+
+The original \texttt{GATHER\_MERGE} advice did not fully
+match after this modification. I removed that constraint,
+allowing PostgreSQL to select a compatible parallel
+execution strategy.
+
+The resulting plan uses a Parallel Seq Scan, Partial
+HashAggregate, Sort, Gather Merge, and Finalize
+GroupAggregate within the subquery.
+
+This reduces the total subquery scan row visits from
+approximately 18 million to 6 million. However, losing
+the ordering provided by the primary-key index introduces
+additional aggregation and sorting costs.
+
+The Partial HashAggregate reports 81 batches and
+approximately 80 MB of disk usage per participating
+process. The subsequent sorting operations also spill
+to disk.
+
+The initial median runtime was 10,378.474 ms, slightly
+slower than the historical baseline. This demonstrates
+that reducing scan work alone does not guarantee better
+performance.
+
+\paragraph{Experiment 2: Subquery-First Indexed Joins.}
+
+Since only 57 orders satisfy the subquery predicate,
+the second experiment places the subquery first in
+the join order and replaces the subsequent Hash Join
+and Merge Join with indexed Nested Loops.
+
+PostgreSQL selects a serial execution plan in which the
+ordered subquery aggregation executes once. The remaining
+joins perform 57 index searches each on \texttt{orders},
+\texttt{customer}, and the outer \texttt{lineitem} relation.
+
+The plan reports no temporary block activity and reduces
+total shared-buffer accesses by approximately 69.3\%
+relative to the representative default plan.
+
+The initial median runtime decreases to 6,394.593 ms,
+a 37.93\% reduction relative to the historical baseline,
+despite an estimated total cost of 889,761.04.
+
+\paragraph{Experiment 3: Serial Original Joins.}
+
+The third experiment investigates the effect of repeated
+parallel computation more directly. The original join
+order, join methods, and access paths are retained,
+while parallel execution is disabled using
+\texttt{NO\_GATHER}.
+
+The subquery executes once rather than three times,
+while the original ordered aggregation and subsequent
+join strategies remain unchanged.
+
+The initial median runtime decreases to 6,609.878 ms,
+a 35.84\% reduction relative to the historical baseline.
+
+The similarity between the initial runtimes of
+Experiments 2 and 3 suggested that eliminating repeated
+subquery execution might explain much of the observed
+improvement. However, this interpretation required
+further validation.
+
+
+\subsection{Experimental Results and Validation}
+
+Table~\ref{tab:q18_behavior} summarizes the execution
+behavior of the four configurations using representative
+plans from the exploratory experiments.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Q18 execution behavior across representative
+    exploratory plans.}
+    \label{tab:q18_behavior}
+
+    \begin{tabular}{lrrrr}
+        \toprule
+        \textbf{Metric} &
+        \textbf{Default} &
+        \textbf{Exp. 1} &
+        \textbf{Exp. 2} &
+        \textbf{Exp. 3} \\
+        \midrule
+        Subquery row visits
+            & 18,003,645 & 6,001,215
+            & 6,001,215 & 6,001,215 \\
+        Shared buffer accesses
+            & 422,971 & 142,590 & 129,888 & 159,165 \\
+        Temporary blocks read
+            & 1,875 & 50,123 & 0 & 625 \\
+        Temporary blocks written
+            & 1,881 & 78,410 & 0 & 627 \\
+        Final result rows
+            & 57 & 57 & 57 & 57 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Although all three alternatives reduce the amount of
+subquery scanning, their execution characteristics
+differ considerably. Experiment 1 introduces substantial
+temporary I/O, while Experiments 2 and 3 avoid repeated
+subquery execution without losing the ordering provided
+by the primary-key index.
+
+\begin{figure}[htbp]
+    \centering
+
+    \includegraphics[width=0.78\textwidth]
+        {q18_runtime.pdf}
+
+    \caption{Q18 exploratory and validation median
+    runtimes. The initial performance improvements of
+    the two serial alternatives did not reproduce
+    during validation.}
+
+    \label{fig:q18_runtime}
+\end{figure}
+
+As shown in Figure~\ref{fig:q18_runtime}, the initial
+performance improvements were not reproduced during
+the fresh validation experiment.
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Q18 estimated costs and fresh validation
+    performance.}
+    \label{tab:q18_validation}
+
+    \begin{tabular}{lrrr}
+        \toprule
+        \textbf{Configuration} &
+        \textbf{Cost} &
+        \textbf{Median (ms)} &
+        \textbf{Reduction} \\
+        \midrule
+        Default
+            & 673,454.54 & 7,960.348 & -- \\
+        Sequential scan
+            & 770,168.10 & 10,231.403 & $-28.53\%$ \\
+        Indexed joins
+            & 889,761.04 & 8,814.826 & $-10.73\%$ \\
+        Serial original
+            & 731,177.41 & 8,612.747 & $-8.20\%$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+None of the three alternatives outperformed the fresh
+default median. However, both serial alternatives were
+faster than the default in two of the three measurement
+rounds, showing that the relative performance ordering
+was not consistent.
+
+To investigate this variability, I compared the
+execution plans from the historical and fresh
+measurements. The inspected default and serial plans
+retained their original execution strategies, estimated
+costs, cardinalities, and parallel worker participation.
+
+The subquery completion times nevertheless varied
+substantially. For example, the default subquery's
+GroupAggregate completion time ranged from approximately
+7.62 to 10.24 seconds across the three validation runs.
+
+These measurements suggest that much of the runtime
+variability occurs within the expensive subquery itself.
+Cache conditions, CPU scheduling, and background system
+activity are possible contributors, but these factors
+were not independently monitored.
+
+Furthermore, the three repeated subquery executions in
+the default plan occur concurrently. Reducing total
+computational work therefore does not necessarily
+produce a proportional reduction in wall-clock runtime.
+
+All three alternatives successfully matched their supplied
+advice constraints and returned complete query results
+equivalent to the default plan.
+
+
+\subsection{PostgreSQL Cardinality Estimation Analysis}
+
+Unlike the performance improvements, the cardinality
+estimation error remained consistent across all four
+configurations.
+
+I examined the PostgreSQL source code responsible for
+estimating grouped results and aggregate-predicate
+selectivity.
+
+\paragraph{Group Count Estimation.}
+
+The planner estimates the number of groups through
+\texttt{get\_number\_of\_groups()} and
+\texttt{estimate\_num\_groups()}
+\citep{pg_source_estimation}.
+
+For Q18, the relevant grouping column is
+\texttt{l\_orderkey}. PostgreSQL's statistics report
+376,816 distinct values, compared with 1,500,000
+actual order groups.
+
+Although the underlying relation's tuple count is
+estimated accurately, the number of distinct groups
+is underestimated by approximately a factor of four.
+
+\paragraph{Aggregate-Predicate Selectivity.}
+
+The next estimation step concerns the predicate
+
+\begin{lstlisting}[language=SQL]
+HAVING SUM(l_quantity) > 300
+\end{lstlisting}
+
+PostgreSQL defines a default selectivity for scalar
+inequality predicates in \texttt{selfuncs.h}:
+
+\begin{lstlisting}[language=C]
+#define DEFAULT_INEQ_SEL 0.3333333333333333
+\end{lstlisting}
+
+The function \texttt{scalarineqsel\_wrapper()} uses
+this fallback when suitable restriction information
+cannot be obtained.
+
+The aggregation-costing function, \texttt{cost\_agg()},
+then applies the estimated predicate selectivity to
+the estimated number of groups
+\citep{pg_source_costsize,pg_source_estimation}.
+
+Using the recorded distinct-value estimate and the
+default inequality selectivity, the estimated number
+of qualifying groups can be reconstructed as
+
+\begin{align}
+    \widehat{N}_{\mathrm{qualifying}}
+        &= \operatorname{round}
+           \left(376816 \times \frac{1}{3}\right)
+           \notag \\
+        &= 125605.
+\end{align}
+
+This exactly matches the reported cardinality estimate.
+
+The actual predicate selectivity is substantially smaller:
+
+\begin{equation}
+    s_{\mathrm{actual}}
+        = \frac{57}{1500000}
+        = 0.0038\%.
+\end{equation}
+
+\begin{table}[htbp]
+    \centering
+    \small
+    \caption{Estimated and actual Q18 subquery
+    cardinalities and selectivity.}
+    \label{tab:q18_cardinality}
+
+    \begin{tabular}{lrr}
+        \toprule
+        \textbf{Component} &
+        \textbf{Estimated} &
+        \textbf{Actual} \\
+        \midrule
+        Input tuples
+            & 6,000,664 & 6,001,215 \\
+        Distinct order groups
+            & 376,816 & 1,500,000 \\
+        HAVING selectivity
+            & 33.33\% (inferred) & 0.0038\% \\
+        Qualifying groups
+            & 125,605 & 57 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The resulting cardinality overestimation is
+
+\begin{equation}
+    \frac{125605}{57} \approx 2204.
+\end{equation}
+
+The numerical reconstruction strongly suggests that
+the error results from a combination of underestimated
+distinct group counts and default inequality selectivity.
+However, the exact function-call sequence was not traced,
+so the use of this fallback remains an inference
+supported by the source code and matching estimates.
+
+\paragraph{Influence on Join Selection.}
+
+The large overestimation of qualifying orders may cause
+indexed Nested Loop joins to appear more expensive than
+they would with the actual cardinality.
+
+This provides a possible explanation for the high
+estimated cost of Experiment 2, which performs only
+57 index searches on each of the three joined relations.
+
+However, the fresh measurements do not establish that
+this alternative is consistently faster. Correcting
+the cardinality estimate was also not tested directly.
+
+Q18 therefore demonstrates a clear cardinality estimation
+problem, but not a reproducible performance advantage
+for any of the tested alternatives.
+
+This distinction is important: identifying inaccurate
+estimates does not, by itself, establish that a different
+execution plan will perform better.
+
+
+
+% 6. DISCUSSION
+
 \section{Discussion}
 \label{sec:discussion}
+
+The two case studies illustrate different challenges
+in cost-based query optimization.
+
+Q07 demonstrates that relatively accurate cardinality
+estimates do not guarantee an efficient execution plan.
+The lineitem-driven alternative receives a substantially
+higher estimated cost, yet consistently executes faster
+than the default plan. The observed differences in
+buffer accesses, access locality, parallel work
+distribution, and hash-table behavior suggest that
+the interaction between these factors is important.
+
+In contrast, Q18 exhibits a large cardinality estimation
+error, but none of the tested alternatives consistently
+outperforms the default plan. Although reducing repeated
+subquery execution decreases the total amount of work,
+the participating processes execute concurrently and
+may benefit from shared cached pages.
+
+These results highlight the distinction between
+estimated cost, total computational work, and measured
+wall-clock execution time.
+
+\subsection{Effectiveness of Plan Advice}
+
+The experiments demonstrate that
+\texttt{pg\_plan\_advice} is useful for investigating
+PostgreSQL's optimizer without rewriting queries or
+changing the database schema.
+
+Generated advice provides a structured representation
+of planner decisions, while modified advice allows
+alternative execution strategies to be evaluated.
+Advice feedback also helps identify incompatible
+constraints before performance measurements are taken.
+
+However, changing one planner decision can affect
+other parts of the execution plan. For example,
+replacing an index scan with a sequential scan can
+also change aggregation methods, join strategies,
+and parallel execution.
+
+Plan advice is therefore particularly useful as an
+experimental tool, although carefully designed
+comparisons are still required to isolate the effects
+of individual decisions.
+
+\subsection{Importance of Performance Validation}
+
+The Q18 results demonstrate why performance comparisons
+against historical baselines require further validation.
+
+Without fresh measurements, the initial experiments
+would have suggested substantial performance improvements
+for both queries. The interleaved validation experiments
+confirmed the Q07 improvement but did not reproduce
+the Q18 improvement.
+
+Reporting both outcomes provides a more reliable
+assessment of the tested execution strategies and
+highlights the importance of repeated measurements,
+result verification, and careful interpretation of
+experimental findings.
+
+
+% 7. LIMITATIONS AND FUTURE WORK
 
 \section{Limitations and Future Work}
 \label{sec:limitations}
 
+\subsection{Limitations}
+
+The experiments were conducted on a single Apple Silicon
+machine using one PostgreSQL development revision and
+TPC-H Scale Factor~1. The results may therefore differ
+across hardware configurations, PostgreSQL versions,
+and larger datasets.
+
+Only three measured executions were performed per
+configuration in each measurement phase. Although
+warm-up runs and rotating execution orders were used,
+cache conditions, CPU scheduling, and background system
+activity were not independently controlled. The results
+do not establish statistical significance.
+
+Several alternative plans also change multiple planner
+decisions simultaneously, making it difficult to isolate
+the contribution of each change.
+
+The source-code investigation was based on implementation
+inspection and numerical reconstruction. No optimizer
+functions were instrumented or modified, and the
+planner's complete path-generation and pruning process
+was not traced. Consequently, the investigation does
+not establish a specific optimizer defect.
+
+Finally, result equivalence was verified against
+PostgreSQL's default execution rather than official
+TPC-H reference answers.
+
+\subsection{Future Work}
+
+Several directions remain open for further investigation:
+
+\begin{itemize}
+    \item Evaluate how changes to cost-model parameters,
+    cache assumptions, and memory settings affect the
+    Q07 plan selection and performance discrepancy.
+
+    \item Investigate alternative methods for estimating
+    distinct group counts and aggregate-predicate
+    selectivity in queries such as Q18.
+
+    \item Instrument PostgreSQL's optimizer to examine
+    path generation, cost comparisons, and pruning
+    decisions directly.
+
+    \item Extend the experiments to larger TPC-H scale
+    factors and other analytical workloads, such as
+    TPC-DS.
+
+    \item Develop a more automated framework for exploring
+    alternative plan advice configurations across a
+    broader query workload.
+\end{itemize}
+
+These extensions could help determine whether the observed
+behavior generalizes beyond the experimental conditions
+used in this project.
+
+
+% 8. CONCLUSION
+
 \section{Conclusion}
 \label{sec:conclusion}
 
-% Enable once references have been added.
-% \bibliographystyle{plainnat}
-% \bibliography{references}
+This project investigated PostgreSQL's query-planner
+decisions using \texttt{pg\_plan\_advice}, combining
+experimental performance comparisons with an examination
+of the optimizer's source code.
+
+The Q07 case study identified a result-equivalent
+alternative execution plan that achieved a reproducible
+$8.47\times$ speedup despite receiving a substantially
+higher estimated cost.
+
+The Q18 case study identified a significant cardinality
+estimation error and demonstrated that reductions in
+execution work do not necessarily produce reproducible
+runtime improvements.
+
+The source-code investigation connected these observations
+to PostgreSQL's scan costing, join costing, parallel
+execution, and cardinality estimation mechanisms, without
+establishing a specific optimizer defect.
+
+Overall, the results demonstrate that
+\texttt{pg\_plan\_advice} provides an effective mechanism
+for investigating the relationship between planner
+decisions, estimated costs, and actual execution
+performance.
+
+
+% REFERENCES
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
 
 \end{document}
