@@ -2883,14 +2883,39 @@ technical report.
 
 ## 10. Final Findings and Open Questions
 
-This section will summarize:
+This investigation demonstrates that `pg_plan_advice` is an
+effective tool for evaluating alternative PostgreSQL execution
+strategies and investigating optimizer decisions without
+modifying the original SQL queries.
 
-- the strongest planner case studies;
-- cases where PostgreSQL selected a clearly reasonable plan;
-- any cases where an alternative plan materially outperformed the default;
-- likely causes of planner mistakes;
-- limitations of the experimental setup;
-- unresolved questions;
-- potential future work.
+Q07 provides a reproducible example of a substantial discrepancy
+between estimated plan cost and actual execution performance,
+achieving an 8.47x speedup with complete result equivalence.
 
-_To be completed._
+Q18 highlights the importance of cardinality estimation,
+parallel execution, and performance variability. Its initial
+runtime improvements did not reproduce during validation,
+emphasizing the need for careful experimental verification.
+
+The source-code investigation identifies relevant costing and
+estimation mechanisms but does not establish a specific
+optimizer defect or definitive causal explanation.
+
+### Open Questions and Future Work
+
+- Which cost-model assumptions contribute most significantly
+  to the Q07 performance discrepancy?
+- How could aggregate-predicate selectivity and distinct-value
+  estimation be improved for queries such as Q18?
+- How sensitive are the observed results to memory settings,
+  cache conditions, hardware, and dataset scale?
+- How does the planner's path generation and pruning process
+  influence the availability of alternative execution strategies?
+- Can similar discrepancies be identified across larger
+  TPC-H datasets and other workloads, such as TPC-DS?
+
+These questions provide directions for further investigation
+beyond the scope of the current project.
+
+The experimental and implementation-level investigations
+are concluded.
