@@ -347,6 +347,11 @@ modified during the experiments. TPC-H was used as an
 experimental workload rather than an official audited
 benchmark.
 
+The experimental scope was narrowed to TPC-H to allow
+a more detailed investigation of the selected queries.
+Evaluation across additional workloads, including
+TPC-DS, is left for future work.
+
 
 \subsection{Baseline Evaluation and Candidate Selection}
 
@@ -550,7 +555,7 @@ between the original and modified execution strategies.
         {Customer--Orders\\Branch};
 
     \node[op] (dsupplier) at (1.7,-1.4)
-        {Supplier--Nation\\Nested Loop};
+        {Supplier--Lineitem\\Nested Loop};
 
     \node[op,fill=orange!10] (dscan) at (1.7,-2.8)
         {Repeated Lineitem\\Index Scans};
@@ -635,8 +640,9 @@ from the exploratory experiments.
 \begin{table}[htbp]
     \centering
     \small
-    \caption{Q07 execution behavior across representative
-    exploratory plans.}
+    \caption{Q07 execution behavior from representative
+exploratory plans and runtime measurements from the
+three validation executions.}
     \label{tab:q07_behavior}
 
     \begin{tabular}{lrrr}
@@ -660,6 +666,13 @@ from the exploratory experiments.
             & 5,924 & 5,924 & 5,924 \\
         Final result rows
             & 4 & 4 & 4 \\
+        \midrule
+Validation median (s)
+    & 8.376 & 0.989 & 6.868 \\
+Validation range (s)
+    & 8.188--12.612
+    & 0.982--1.078
+    & 6.237--7.310 \\
         \bottomrule
     \end{tabular}
 \end{table}
@@ -674,6 +687,10 @@ fresh validation experiment. The alternative achieved a
 median runtime of 989.212 ms, compared with 8,376.299 ms
 for the default plan. This corresponds to an 88.19\%
 runtime reduction and an $8.47\times$ speedup.
+Even the slowest validation execution of the
+lineitem-driven alternative was more than seven times
+faster than the fastest default execution, further
+supporting the reproducibility of the improvement.
 
 The serial configuration achieved a median runtime of
 6,867.575 ms, an 18.01\% reduction relative to the fresh
@@ -917,30 +934,25 @@ HAVING SUM(l_quantity) > 300;
 The default plan uses an Index Scan on
 \texttt{lineitem\_pkey}, followed by a GroupAggregate.
 The primary-key index provides ordered input on
-\texttt{l\_orderkey}, allowing the aggregation to proceed
-without an additional sorting operation.
-
-The subquery result is then joined with \texttt{orders},
-\texttt{customer}, and the outer \texttt{lineitem}
-relation using a combination of Hash Join, Merge Join,
-and Nested Loop.
+\texttt{l\_orderkey}, allowing aggregation without an
+additional sorting operation. The subquery result is
+then joined with \texttt{orders}, \texttt{customer},
+and the outer \texttt{lineitem} relation using a
+combination of Hash Join, Merge Join, and Nested Loop.
 
 Although the overall plan uses parallel execution,
 the subquery is independently executed by both workers
 and the participating leader. Each process scans and
-aggregates the entire lineitem relation.
+aggregates the entire lineitem relation, resulting in
+approximately 18 million row visits despite the
+relation containing only 6,001,215 rows.
 
-Consequently, the subquery performs approximately
-18 million row visits despite the relation containing
-only 6,001,215 rows.
-
-A second observation is the substantial difference
-between estimated and actual subquery cardinality.
-PostgreSQL estimates that 125,605 groups satisfy the
-aggregate predicate, while only 57 groups qualify.
-
-The historical baseline median runtime was 10,302.192 ms,
-with an estimated total cost of 673,454.54.
+Another important observation is the difference between
+estimated and actual subquery cardinality. PostgreSQL
+estimates that 125,605 groups satisfy the aggregate
+predicate, while only 57 groups qualify. The historical
+baseline median runtime was 10,302.192 ms, with an
+estimated total cost of 673,454.54.
 
 
 \subsection{Alternative Execution Strategies}
@@ -959,7 +971,6 @@ The original \texttt{GATHER\_MERGE} advice did not fully
 match after this modification. I removed that constraint,
 allowing PostgreSQL to select a compatible parallel
 execution strategy.
-
 The resulting plan uses a Parallel Seq Scan, Partial
 HashAggregate, Sort, Gather Merge, and Finalize
 GroupAggregate within the subquery.
@@ -973,7 +984,6 @@ The Partial HashAggregate reports 81 batches and
 approximately 80 MB of disk usage per participating
 process. The subsequent sorting operations also spill
 to disk.
-
 The initial median runtime was 10,378.474 ms, slightly
 slower than the historical baseline. This demonstrates
 that reducing scan work alone does not guarantee better
@@ -1086,33 +1096,51 @@ the fresh validation experiment.
     \centering
     \small
     \caption{Q18 estimated costs and fresh validation
-    performance.}
+    performance. Runtime ranges represent the minimum
+    and maximum of three measured executions.}
     \label{tab:q18_validation}
 
-    \begin{tabular}{lrrr}
+    \begin{tabular}{lrrrr}
         \toprule
         \textbf{Configuration} &
-        \textbf{Cost} &
-        \textbf{Median (ms)} &
+        \textbf{Cost } &
+        \textbf{Median (s)} &
+        \textbf{Range (s)} &
         \textbf{Reduction} \\
         \midrule
         Default
-            & 673,454.54 & 7,960.348 & -- \\
+            & 673,454.54
+            & 7.960
+            & 7.926--10.648
+            & -- \\
         Sequential scan
-            & 770,168.10 & 10,231.403 & $-28.53\%$ \\
+            & 770,168.10
+            & 10.231
+            & 7.626--10.289
+            & $-28.53\%$ \\
         Indexed joins
-            & 889,761.04 & 8,814.826 & $-10.73\%$ \\
+            & 889,761.04
+            & 8.815
+            & 6.931--9.153
+            & $-10.73\%$ \\
         Serial original
-            & 731,177.41 & 8,612.747 & $-8.20\%$ \\
+            & 731,177.41
+            & 8.613
+            & 7.194--9.633
+            & $-8.20\%$ \\
         \bottomrule
     \end{tabular}
 \end{table}
 
 None of the three alternatives outperformed the fresh
-default median. However, both serial alternatives were
-faster than the default in two of the three measurement
-rounds, showing that the relative performance ordering
-was not consistent.
+default median. However, the observed runtime ranges
+overlap substantially across all four configurations.
+Both serial alternatives were faster than the default
+in two of the three measurement rounds, showing that
+the relative performance ordering was not consistent.
+These observations do not establish a statistically
+significant performance difference, but highlight the
+importance of repeated measurements.
 
 To investigate this variability, I compared the
 execution plans from the historical and fresh
@@ -1124,7 +1152,6 @@ The subquery completion times nevertheless varied
 substantially. For example, the default subquery's
 GroupAggregate completion time ranged from approximately
 7.62 to 10.24 seconds across the three validation runs.
-
 These measurements suggest that much of the runtime
 variability occurs within the expensive subquery itself.
 Cache conditions, CPU scheduling, and background system
@@ -1135,7 +1162,6 @@ Furthermore, the three repeated subquery executions in
 the default plan occur concurrently. Reducing total
 computational work therefore does not necessarily
 produce a proportional reduction in wall-clock runtime.
-
 All three alternatives successfully matched their supplied
 advice constraints and returned complete query results
 equivalent to the default plan.
@@ -1444,6 +1470,8 @@ performance.
 
 
 % REFERENCES
+
+\setlength{\bibsep}{2pt}
 
 \bibliographystyle{unsrtnat}
 \bibliography{references}
