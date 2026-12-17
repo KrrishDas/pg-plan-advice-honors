@@ -172,6 +172,17 @@ rather than establish a specific optimizer defect.
 
 \subsection{Cost-Based Query Optimization}
 
+Cost-based query optimization was pioneered by the
+System R optimizer, which established a systematic
+framework for selecting access paths, join methods,
+and join orders based on estimated execution costs
+\citep{selinger1979access}.
+
+The fundamental challenge in this approach is that
+the optimizer must select an execution strategy
+before observing its actual runtime, relying instead
+on statistical estimates and a mathematical cost model.
+
 PostgreSQL's optimizer considers alternative execution paths
 for accessing tables, joining relations, sorting, and aggregation.
 Each path has a startup cost, representing the estimated work
@@ -211,8 +222,22 @@ simplified cardinality estimate is
 where $\widehat{N}_{R}$ is the estimated input cardinality
 and $\widehat{s}(p)$ is the estimated selectivity.
 
-Errors in cardinality estimates can affect later decisions
-involving join ordering, access paths, and aggregation.
+Errors in cardinality estimates can propagate through
+successive join operations, affecting the estimated
+sizes of intermediate results and influencing subsequent
+planner decisions \citep{ioannidis1991propagation}.
+
+The practical significance of these errors has been
+demonstrated by \citet{leis2015good}, who evaluated
+the relative contributions of cardinality estimation,
+cost modeling, and plan enumeration to query performance.
+Their experiments found that cardinality estimation
+errors had a substantially greater impact on query
+performance than inaccuracies in the cost model.
+
+These findings motivate examining both cardinality
+estimates and estimated execution costs when investigating
+the effectiveness of PostgreSQL's planner.
 
 
 \subsection{Physical Execution Strategies}
@@ -376,9 +401,61 @@ and 10,302.192 ms, respectively.
 
 \subsection{Alternative-Plan Experiments}
 
-For each query, I inspected the default execution plan
-and modified selected advice directives while retaining
-other constraints where possible.
+I selected alternative execution plans based on the
+bottlenecks identified in the default execution plans
+using \texttt{EXPLAIN ANALYZE}. The selection criteria
+were the concentration of buffer accesses, repeated
+computation across parallel processes, and discrepancies
+between estimated and actual cardinalities.
+
+\paragraph{Q07.}
+
+The repeated index scans on \texttt{lineitem} accounted
+for approximately 89.9\% of total shared-buffer accesses.
+Since the cardinality estimates for this operation were
+relatively accurate, I focused on the physical execution
+strategy.
+
+I selected a sequential scan with a hash join to
+eliminate repeated index lookups and evaluate whether
+processing \texttt{lineitem} directly would provide
+more efficient data access. I also selected a serial
+version of the original plan to determine whether
+eliminating duplicated work across parallel processes
+would be sufficient to improve performance without
+changing the original access paths or join methods.
+
+\paragraph{Q18.}
+
+The default plan independently scanned and aggregated
+the entire \texttt{lineitem} relation three times,
+while the aggregation produced only 57 qualifying
+orders against an estimate of 125,605.
+
+I selected a sequential scan to evaluate whether the
+benefit of ordered index access justified its cost
+when every tuple had to be processed. The small number
+of qualifying orders also motivated a subquery-first
+join order with indexed Nested Loops, allowing subsequent
+relations to be accessed through selective index lookups.
+Finally, I selected a serial version of the original
+plan to evaluate the effect of eliminating repeated
+aggregation while preserving the original access paths
+and join strategies.
+
+\paragraph{Scope of Plan Selection.}
+
+I restricted the investigation to these five
+configurations because each directly addressed an
+observed source of execution work or a specific
+cardinality estimation discrepancy. Additional
+combinations of join orders and physical operators
+would have expanded the search space without providing
+a comparably direct test of the identified bottlenecks.
+
+For each configuration, I modified selected advice
+directives while retaining other constraints where
+possible.
 
 The \texttt{run\_plan\_experiment.py} script checked the
 original and modified plans before execution, verified
